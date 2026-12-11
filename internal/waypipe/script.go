@@ -117,8 +117,13 @@ func (a App) Script() string {
 }
 
 // Command is the remote command line that runs the launch script. Its stdin
-// must stay open while the app runs: closing it stops the app.
+// must stay open while the app runs: writing StopLine to it stops the app,
+// waiting for it as long as it takes, and closing it stops the app with the
+// quit timeout.
 func (a App) Command() string { return remotesh.Command("tether-app", a.Script()) }
+
+// StopLine, written to the launch script's stdin, asks it to stop the app.
+const StopLine = "stop\n"
 
 // words quotes each of args for sh, separated by spaces.
 func words(args []string) string {

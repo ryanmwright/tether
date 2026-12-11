@@ -3,6 +3,7 @@
 package api
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -118,6 +119,63 @@ type HostStatus struct {
 	// AuthorizedKeys are public keys lent to the host: in its
 	// authorized_keys while wanted.
 	AuthorizedKeys []AuthKeyStatus `json:"authorized_keys,omitempty"`
+	// Apps are the host's remote apps: those its active profiles offer, and
+	// those launched on it.
+	Apps []AppStatus `json:"apps,omitempty"`
+}
+
+// AppState is where a remote app is in its life.
+type AppState string
+
+const (
+	AppAvailable AppState = "available" // offered by an active profile, not running
+	AppStarting  AppState = "starting"
+	AppRunning   AppState = "running"
+	AppStopping  AppState = "stopping" // asked to quit; it may be asking to save
+	AppExited    AppState = "exited"
+	AppFailed    AppState = "failed"
+	AppLost      AppState = "lost"      // the connection dropped under it
+	AppElsewhere AppState = "elsewhere" // another machine took it over
+)
+
+// AppStatus is a remote app shown here through waypipe.
+type AppStatus struct {
+	// ID is "<profile>/<name>" for an app from a profile, or
+	// "<host>:<name>" for one launched ad hoc.
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Label        string     `json:"label,omitempty"`
+	Profile      string     `json:"profile,omitempty"`
+	Command      []string   `json:"command,omitempty"` // the command and args, for a command app
+	Flatpak      string     `json:"flatpak,omitempty"`
+	DesktopEntry string     `json:"desktop_entry,omitempty"`
+	State        AppState   `json:"state"`
+	Started      *time.Time `json:"started,omitempty"`
+	ExitCode     *int       `json:"exit_code,omitempty"`
+	Error        string     `json:"error,omitempty"`
+	LogPath      string     `json:"log_path,omitempty"` // the latest run's output
+}
+
+// Title names the app for people: its label, or its name.
+func (a AppStatus) Title() string {
+	if a.Label != "" {
+		return a.Label
+	}
+	return a.Name
+}
+
+// Detail is a line about the app's state: its error, its exit status, or
+// since when it runs.
+func (a AppStatus) Detail() string {
+	switch {
+	case a.Error != "":
+		return a.Error
+	case a.ExitCode != nil && *a.ExitCode != 0:
+		return fmt.Sprintf("exited with status %d", *a.ExitCode)
+	case a.State == AppRunning && a.Started != nil:
+		return "since " + a.Started.Local().Format(time.TimeOnly)
+	}
+	return ""
 }
 
 // Title names the host for people: its display name, or else its name.

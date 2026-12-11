@@ -53,6 +53,10 @@ type Options struct {
 	// GPGMachine names this machine in remote gpg socket paths (default:
 	// gpg.MachineID).
 	GPGMachine string
+
+	// started, if set, is called with the daemon once it serves: tests use
+	// it to reach what has no RPC yet.
+	started func(*Daemon)
 }
 
 type Daemon struct {
@@ -224,6 +228,9 @@ func Run(ctx context.Context, opts Options) error {
 		}()
 	}
 
+	if opts.started != nil {
+		opts.started(d)
+	}
 	d.log.Info("daemon started", "version", opts.Version, "socket", opts.SocketPath, "config", opts.ConfigPath)
 	if err := sdNotify("READY=1"); err != nil {
 		d.log.Warn("sd_notify failed", "err", err)
@@ -355,6 +362,7 @@ func (d *Daemon) startSession(name string) {
 	ctlPath := filepath.Join(filepath.Dir(d.opts.SocketPath), "ctl", name)
 	s := newSession(name, ctlPath, d.opts.SSH, d.usb, d.log, d.notify)
 	s.keys = d.keys
+	s.runDir = filepath.Dir(d.opts.SocketPath)
 	s.gpgID = d.opts.GPGMachine
 	if s.gpgID == "" {
 		s.gpgID = gpg.MachineID()
@@ -375,7 +383,8 @@ func (d *Daemon) recompute() {
 		host, _ := d.host(name)
 		w := want{backoff: d.cfg.Defaults.ReconnectBackoff, checkTargets: d.cfg.Defaults.CheckTargets,
 			forwards: map[string]wantForward{}, mounts: map[string]wantMount{}, usb: map[string]wantUSB{},
-			authKeys: map[string]wantAuthKey{}}
+			authKeys: map[string]wantAuthKey{}, apps: map[string]wantApp{},
+			waypipe: d.cfg.Defaults.Waypipe, waypipeArgs: d.cfg.Defaults.WaypipeArgs, title: host.DisplayName}
 		wanted := d.upHosts[name]
 		for _, pname := range slices.Sorted(maps.Keys(d.active)) {
 			p := d.cfg.Profiles[pname]
@@ -400,6 +409,7 @@ func (d *Daemon) recompute() {
 				wk.profiles = append(w.authKeys[key].profiles, pname)
 				w.authKeys[key] = wk
 			}
+			maps.Copy(w.apps, profileApps(pname, p))
 		}
 		for key, wu := range d.adhocUSB[name] {
 			wanted = true
@@ -422,7 +432,7 @@ func (d *Daemon) recompute() {
 		if wanted {
 			w.dest = host.Dest()
 		} else {
-			w.forwards, w.mounts, w.usb, w.authKeys = nil, nil, nil, nil
+			w.forwards, w.mounts, w.usb, w.authKeys, w.apps = nil, nil, nil, nil, nil
 		}
 		h.s.setWant(w)
 	}

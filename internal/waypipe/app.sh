@@ -17,10 +17,20 @@
 # and the functions app_env and quit_cmd, and puts the app's words (command
 # and args, or just args) in "$@".
 #
+# Standard input is the channel to tether. A "stop" line asks the app to
+# quit and waits for it as long as it takes (it may ask to save); EOF (the
+# connection is gone, or tether is disconnecting) gives it quit_timeout
+# seconds.
+#
 # Standard output carries key=value lines for tether: key=, pid=, app_exit=,
 # moved=. Exit status: ExitMissing (3) a tool is missing, ExitNotFound (4)
 # the app isn't installed, ExitMoved (5) another machine took the app,
 # otherwise the app's own status.
+#
+# Where the remote has user systemd, the app runs in its own scope unit, so
+# processes that detach (Kate forks itself into the background) are still
+# tracked: the app runs while the scope has processes, and stopping it
+# signals the scope. Elsewhere it's tracked by waypipe's process group.
 
 set -f
 
@@ -45,6 +55,19 @@ find_tool() {
 export XDG_RUNTIME_DIR
 
 waypipe=$(find_tool waypipe) || die 3 "waypipe not found on the remote; install it there"
+
+# User systemd, if it's reachable (through $XDG_RUNTIME_DIR/systemd).
+sd_opts=
+if sd_run=$(find_tool systemd-run) && sd_ctl=$(find_tool systemctl) &&
+	sd_ver=$("$sd_ctl" --user show --property=Version --value 2>/dev/null </dev/null) && [ -n "$sd_ver" ]; then
+	# systemd-run expands $VARS (and turns $$ into $) in the command from
+	# 254 on, which would mangle the shell code it runs.
+	sd_ver=${sd_ver%%[!0-9]*}
+	[ "${sd_ver:-0}" -ge 254 ] && sd_opts=--expand-environment=no
+else
+	sd_run=
+fi
+sdctl() { "$sd_ctl" --user "$@" </dev/null; }
 
 # --- what to run ---------------------------------------------------------
 
@@ -136,9 +159,13 @@ if [ -n "$is_flatpak" ]; then
 	set -- "$flatpak" run --socket=wayland "$@"
 fi
 
-drs=
+# An isolated app gets a bus of its own. It's started inside waypipe, so
+# services the bus starts (the portal) show their windows here too, and it's
+# a daemon of its own rather than dbus-run-session, so an app that detaches
+# keeps it.
+bus_daemon=
 if [ "$dbus" = isolated ]; then
-	drs=$(find_tool dbus-run-session) || die 3 "dbus-run-session not found on the remote; install dbus there, or set dbus = \"session\""
+	bus_daemon=$(find_tool dbus-daemon) || die 3 "dbus-daemon not found on the remote; install dbus there, or set dbus = \"session\""
 	unset DBUS_SESSION_BUS_ADDRESS
 fi
 
@@ -149,49 +176,128 @@ inst=$XDG_RUNTIME_DIR/tether-apps
 reg=$inst/$key
 pidfile=$inst/$key.$$.pid
 statusfile=$inst/$key.$$.status
+eof=$inst/$key.$$.eof
 log=$inst/$key.$$.log
 : >"$log"
 
-# wrap runs inside waypipe (and dbus-run-session): it starts the app, writes
-# its PID and bus, and records its exit status, which waypipe doesn't pass
-# on.
-wrap='pidfile=$1 statusfile=$2; shift 2
+# The scope units: the app's, and its bus's. The bus has its own, so the
+# services it starts don't count as the app still running.
+unit='' bus_unit='' cg=''
+if [ -n "$sd_run" ]; then
+	unit=tether-app-$key-$$
+	[ -n "$bus_daemon" ] && bus_unit=$unit-bus
+fi
+
+# wrap runs inside waypipe: it starts the app's bus if it's isolated, then
+# the app, writes their PIDs and the bus address, and records the app's exit
+# status, which waypipe doesn't pass on.
+wrap='pidfile=$1 statusfile=$2 bus_daemon=$3 sd_run=$4 bus_unit=$5 scoped=$6; shift 6
+start_bus() {
+	if [ -n "$bus_unit" ]; then
+		"$sd_run" --user --scope --quiet --collect --unit="$bus_unit" -- \
+			"$bus_daemon" --session --fork --print-address=1 --print-pid=1
+	else
+		"$bus_daemon" --session --fork --print-address=1 --print-pid=1
+	fi </dev/null
+}
+bus_pid=
+if [ -n "$bus_daemon" ]; then
+	bus=$(start_bus) || { echo "tether-app: could not start dbus-daemon" >&2; echo 3 >"$statusfile"; exit 3; }
+	DBUS_SESSION_BUS_ADDRESS=$(printf "%s\n" "$bus" | sed -n 1p)
+	bus_pid=$(printf "%s\n" "$bus" | sed -n 2p)
+	export DBUS_SESSION_BUS_ADDRESS
+fi
 "$@" </dev/null &
 pid=$!
-printf "%s\n%s\n" "$pid" "$DBUS_SESSION_BUS_ADDRESS" >"$pidfile.tmp" && mv -f "$pidfile.tmp" "$pidfile"
+printf "%s\n%s\n%s\n" "$pid" "$DBUS_SESSION_BUS_ADDRESS" "$bus_pid" >"$pidfile.tmp" && mv -f "$pidfile.tmp" "$pidfile"
 trap "kill -TERM $pid 2>/dev/null" TERM HUP INT
 while :; do wait "$pid"; rc=$?; kill -0 "$pid" 2>/dev/null || break; done
 echo "$rc" >"$statusfile"
+# In a scope, an app that detached (Kate forks into the background) is
+# still there: stay while it is, since waypipe ends its display when this
+# exits. Only builtins while looking, or they would count.
+if [ -n "$scoped" ]; then
+	procs=
+	cg=$(sed -n "s/^0:://p" /proc/self/cgroup)
+	for d in /sys/fs/cgroup /sys/fs/cgroup/unified; do
+		[ -n "$cg" ] && [ -r "$d$cg/cgroup.procs" ] && { procs=$d$cg/cgroup.procs; break; }
+	done
+	while [ -n "$procs" ] && [ -r "$procs" ]; do
+		left=
+		while IFS= read -r p; do
+			[ "$p" = "$$" ] && continue
+			c=
+			[ -r "/proc/$p/comm" ] && IFS= read -r c <"/proc/$p/comm"
+			[ "$c" = waypipe ] || { left=1; break; }
+		done <"$procs"
+		[ -n "$left" ] || break
+		sleep 0.2 2>/dev/null || sleep 1
+	done
+fi
 exit "$rc"'
 
 setsid=$(find_tool setsid) || setsid=
-inhibit_pid='' tail_pid='' watch_pid='' app_pid='' app_bus=''
+inhibit_pid='' tail_pid='' watch_pid='' app_pid='' app_bus='' app_bus_pid=''
+
+read_app() {
+	[ -n "$app_pid" ] && return 0
+	[ -f "$pidfile" ] || return 1
+	{ IFS= read -r app_pid; IFS= read -r app_bus; IFS= read -r app_bus_pid; } <"$pidfile"
+	[ -n "$app_pid" ]
+}
+
+# scope_pids prints the PIDs in the app's scope, if it has one.
+scope_pids() {
+	[ -n "$unit" ] || return 0
+	[ -n "$cg" ] || cg=$(sdctl show --property=ControlGroup --value "$unit.scope" 2>/dev/null)
+	[ -n "$cg" ] || return 0
+	for d in /sys/fs/cgroup /sys/fs/cgroup/unified /sys/fs/cgroup/systemd; do
+		[ -r "$d$cg/cgroup.procs" ] && { cat "$d$cg/cgroup.procs" 2>/dev/null; return 0; }
+	done
+}
+
+# app_pids prints what's in the scope besides waypipe: the app, including
+# processes that detached from it.
+app_pids() {
+	for p in $(scope_pids); do
+		[ "$(cat "/proc/$p/comm" 2>/dev/null)" = waypipe ] || echo "$p"
+	done
+}
+
+# app_running says whether the app is up: its process, or what's left of it
+# in its scope.
+app_running() {
+	kill -0 "$app_pid" 2>/dev/null && return 0
+	[ -n "$(app_pids)" ]
+}
+
+# group_alive says whether anything of waypipe's and the app's is left.
+group_alive() {
+	if [ -n "$setsid" ]; then kill -0 -"$wp" 2>/dev/null; else kill -0 "$wp" 2>/dev/null; fi && return 0
+	[ -n "$(scope_pids)" ]
+}
+
+signal_group() {
+	if [ -n "$setsid" ]; then kill "-$1" -"$wp" 2>/dev/null; else kill "-$1" "$wp" 2>/dev/null; fi
+	[ -z "$unit" ] || sdctl kill --signal="$1" "$unit.scope" >/dev/null 2>&1
+}
+
+stop_bus() {
+	read_app
+	[ -z "$app_bus_pid" ] || kill -TERM "$app_bus_pid" 2>/dev/null
+	[ -z "$bus_unit" ] || sdctl kill "$bus_unit.scope" >/dev/null 2>&1
+}
 
 cleanup() {
 	pause # let tail copy the app's last lines
 	for p in "$inhibit_pid" "$tail_pid" "$watch_pid"; do
 		[ -n "$p" ] && { kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; }
 	done
+	stop_bus
 	if [ -f "$reg" ] && grep -qx "script_pid=$$" "$reg" 2>/dev/null; then
 		rm -f "$reg"
 	fi
-	rm -f "$reg.$$" "$pidfile" "$pidfile.tmp" "$statusfile" "$log"
-}
-
-# group_alive says whether anything in waypipe's process group is left.
-group_alive() {
-	if [ -n "$setsid" ]; then kill -0 -"$wp" 2>/dev/null; else kill -0 "$wp" 2>/dev/null; fi
-}
-
-signal_group() {
-	if [ -n "$setsid" ]; then kill "-$1" -"$wp" 2>/dev/null; else kill "-$1" "$wp" 2>/dev/null; fi
-}
-
-read_app() {
-	[ -n "$app_pid" ] && return 0
-	[ -f "$pidfile" ] || return 1
-	{ IFS= read -r app_pid; IFS= read -r app_bus; } <"$pidfile"
-	[ -n "$app_pid" ]
+	rm -f "$reg.$$" "$pidfile" "$pidfile.tmp" "$statusfile" "$eof" "$log"
 }
 
 # flatpak_child prints the PID of the sandboxed app that flatpak run
@@ -228,20 +334,27 @@ quit_app() {
 		c=$(flatpak_child)
 		[ -n "$c" ] && kill -TERM "$c" 2>/dev/null && return
 	fi
-	kill -TERM "$app_pid" 2>/dev/null
+	kill -TERM "$app_pid" 2>/dev/null && return
+	# The app detached: ask what's left of it.
+	for p in $(app_pids); do kill -TERM "$p" 2>/dev/null; done
 }
 
 # shutdown stops the app in two stages, so it can save its state while it
-# still has a display: a clean quit, then waypipe.
+# still has a display: a clean quit, then waypipe. With patient set (tether
+# asked to stop the app), the quit takes as long as the app needs, until the
+# connection goes; otherwise it gets quit_timeout seconds.
 shutdown() {
-	trap '' HUP TERM INT USR1
-	code=$1
-	if read_app && kill -0 "$app_pid" 2>/dev/null; then
+	trap '' HUP TERM INT USR1 USR2
+	code=$1 patient=$2
+	if read_app && app_running; then
 		quit_app
 		n=$((quit_timeout * 5))
-		while [ "$n" -gt 0 ] && kill -0 "$app_pid" 2>/dev/null; do
+		while app_running; do
+			if [ -z "$patient" ] || [ -e "$eof" ]; then
+				[ "$n" -gt 0 ] || break
+				n=$((n - 1))
+			fi
 			pause
-			n=$((n - 1))
 		done
 	fi
 	signal_group TERM
@@ -263,9 +376,11 @@ shutdown() {
 
 # --- run -----------------------------------------------------------------
 
-set -- sh -c "$wrap" tether-app-run "$pidfile" "$statusfile" "$@"
-[ -n "$drs" ] && set -- "$drs" -- "$@"
+set -- sh -c "$wrap" tether-app-run "$pidfile" "$statusfile" "$bus_daemon" "$sd_run" "$bus_unit" "$unit" "$@"
 eval "set -- \"\$waypipe\" $waypipe_args --socket \"\$socket\" server -- \"\$@\""
+if [ -n "$unit" ]; then
+	set -- "$sd_run" --user --scope --quiet --collect $sd_opts --unit="$unit" -- "$@"
+fi
 
 exec 3<&0
 ${setsid:+"$setsid"} "$@" </dev/null >>"$log" 2>&1 &
@@ -276,15 +391,18 @@ wp=$!
 trap '' PIPE
 trap 'shutdown' HUP TERM INT
 trap 'shutdown 5' USR1
+trap 'shutdown "" patient' USR2
 
 # The app's output goes to a file, not the channel, so the app doesn't die
 # writing to a dead connection; this copies it to the channel while it's up.
 tail -n +1 -f "$log" >&2 2>/dev/null &
 tail_pid=$!
 
-# Closing the channel (tether stops the app, or the connection drops) ends
-# the app.
-${setsid:+"$setsid"} sh -c 'cat >/dev/null; kill -HUP "$1"' tether-app-watch $$ <&3 >/dev/null 2>&1 &
+# A "stop" line from tether stops the app, waiting for it; closing the
+# channel (the connection drops, or tether disconnects) stops it with the
+# quit timeout.
+${setsid:+"$setsid"} sh -c 'while IFS= read -r l; do [ "$l" = stop ] && kill -USR2 "$1"; done; : >"$2"; kill -HUP "$1"' \
+	tether-app-watch $$ "$eof" <&3 >/dev/null 2>&1 &
 watch_pid=$!
 exec 3<&-
 
@@ -304,11 +422,16 @@ if [ -n "$app_pid" ]; then
 	printf 'script_pid=%s\napp_pid=%s\nowner=%s\nowner_id=%s\nbackend=waypipe\nstarted=%s\n' \
 		"$$" "$app_pid" "$owner" "$owner_id" "$started" >"$reg.$$" && mv -f "$reg.$$" "$reg"
 	say "pid=$app_pid"
+	scope_pids >/dev/null # look the scope's cgroup up while it's there
 fi
 
 wait "$wp"
 wp_rc=$?
-trap '' HUP TERM INT USR1
+# An app that detached from waypipe is still in its scope.
+while [ -n "$(app_pids)" ]; do
+	pause
+done
+trap '' HUP TERM INT USR1 USR2
 signal_group TERM
 code=$wp_rc
 if [ -f "$statusfile" ]; then

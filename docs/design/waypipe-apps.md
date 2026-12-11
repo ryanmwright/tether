@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T4 are done, and T0 is partly done (see "T0 results", including the decisions for T5). "Findings from implementation" lists where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T5 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1294,6 +1294,86 @@ These replace the design above where they disagree.
 - **Login profile:** the script sources `/etc/profile` and `~/.profile`,
   skipping a file that `sh -n` rejects (a bash-only `~/.profile` would
   otherwise end the script), then puts the session's own `PATH` first.
+
+## Findings from implementation (T5, 2026-12-11)
+
+The daemon runtime (`internal/daemon/apps.go`) and the launch script
+changes that T0 decided on. Checked in the Plasma VM with real Kate 26.04
+and waypipe 0.11, and with the fakes in tests.
+
+**Scopes (the T0 decision, as built)**
+
+- Each app runs in a `systemd-run --user --scope` unit,
+  `tether-app-<key>-<pid>`. Its private bus runs in a second scope,
+  `…-bus`. Services that the private bus starts (the portals,
+  at-spi) live in the bus scope, so they don't count as the app still
+  running.
+- systemd is found through `$XDG_RUNTIME_DIR/systemd` only;
+  `DBUS_SESSION_BUS_ADDRESS` doesn't help `systemctl --user`. Where it
+  isn't reachable, the script falls back to process-group tracking (as
+  in the tests over sshtest).
+- **waypipe ends an app's display when its direct child exits.** A
+  daemonizing app races with that: Kate's parent exits at once, waypipe
+  then shuts down, and the detached Kate died before connecting (T0
+  saw it win the race once). So the wrapper inside waypipe stays alive
+  while anything but waypipe is left in the app's scope. With that,
+  plain `kate` (no `-b`) works end to end. `app import` adding `-b` is
+  only needed where there's no user systemd.
+- **`systemd-run` ≥ 254 expands `$VARS` in the command and turns `$$`
+  into `$`**, which mangled the shell code it runs. The script passes
+  `--expand-environment=no` when the version has it.
+- Under `isolated`, the script starts `dbus-daemon --session --fork`
+  (inside waypipe, so the portal gets waypipe's display) instead of
+  `dbus-run-session`, in both modes, and stops it when the app ends.
+
+**Stopping**
+
+- The script's stdin takes a `stop` line (`waypipe.StopLine`): the app
+  is asked to quit and gets as long as it needs. EOF gives it
+  `quit_timeout`. EOF after `stop` starts the timeout then. Checked
+  with Kate: its "save or discard?" prompt shows at home and waits past
+  the 10s timeout; Save writes the file and everything on the remote
+  ends (app, waypipe, bus, portals, scopes, registry).
+- The daemon sends `stop` for an explicit stop, and for an app that is
+  no longer offered while its host stays connected (another profile
+  keeps the host up, or the app was removed from the config). It closes
+  stdin when the connection is about to go (the host goes down, or the
+  daemon stops). It then waits up to the longest `quit_timeout` plus 5s
+  before it takes the display away. A dropped connection marks apps
+  `lost`, and the script cleans up on the remote by itself.
+- New state **`stopping`** (asked to quit, maybe prompting).
+
+**Daemon behavior**
+
+- One waypipe client and forward per host, started with the first app
+  and stopped with the last. The client gets
+  `--title-prefix "[<display name>] "`. `defaults.waypipe_args` go to
+  the server only. The client stays on the display of the first launch.
+  A launch that names another display is refused while apps run there.
+- **Hand-off detection is by time and status**: exit 0 within 3s of
+  the app starting (the script's `pid=` line), and not asked to stop.
+  `runApp` waits out those 3s, so the caller gets the hand-off error
+  instead of a silent success. An app the user closes within 3s is
+  reported as a hand-off too.
+- `restart = "on-failure"` relaunches after a crash (a nonzero status
+  other than 3 and 4) or a lost connection. It gives up after 3 failures
+  in a minute. A missing tool (3), a missing app (4), a hand-off and
+  `elsewhere` (5) are never relaunched.
+- `autostart` launches once per connection while the profile is
+  active. A launch that fails before the script runs (no Wayland
+  display yet) is retried on the forward retry interval.
+- When a connection drops, an app's ssh channel can end (status 255)
+  just before the master is seen to die. The daemon waits up to 2s for
+  the master and records `lost`, not `failed`, so on-failure doesn't
+  relaunch into the dead connection.
+- Ad-hoc launches are `<host>:<command name>`, with `-2`, `-3` … when one
+  is already running. A launch on a host that's down brings it up; a
+  catalog launch brings its profile up.
+- Logs: `$XDG_RUNTIME_DIR/tether/apps/<host>-<profile>-<name>-<n>.log`
+  (ad hoc: `<host>-<name>-<n>.log`), with the last 5 runs kept.
+- `Daemon.runApp`/`stopApp` exist without RPC. Tests reach them through
+  an unexported `Options.started` hook. T6 adds the RPC methods and the
+  protocol bump; `HostStatus.Apps` and `api.AppStatus` are already in.
 
 ## T0 results (partial, 2026-12-11)
 

@@ -130,8 +130,15 @@ exit 0
 
 // fakeApp logs its args and environment, quits (slowly) on SIGTERM unless
 // FAKE_IGNORE_TERM is set, quits when $FAKE_DIR/quit appears, and exits
-// with FAKE_EXIT after FAKE_RUN_FOR tenths of a second if that's set.
+// with FAKE_EXIT after FAKE_RUN_FOR tenths of a second if that's set. With
+// FAKE_DAEMONIZE set it runs again in the background, in a session of its
+// own, and exits 0 at once, as Kate does.
 const fakeApp = `#!/bin/sh
+if [ -n "$FAKE_DAEMONIZE" ]; then
+	echo "app detach" >>"$FAKE_LOG"
+	FAKE_DAEMONIZE= setsid "$0" "$@" </dev/null >/dev/null 2>&1 &
+	exit 0
+fi
 echo "app start $*" >>"$FAKE_LOG"
 env >"$FAKE_DIR/app.env"
 if [ -n "$FAKE_IGNORE_TERM" ]; then trap '' TERM
@@ -146,11 +153,14 @@ while :; do
 done
 `
 
-const fakeDBusRunSession = `#!/bin/sh
-[ "$1" = -- ] && shift
-DBUS_SESSION_BUS_ADDRESS=unix:path=/fake/private-bus
-export DBUS_SESSION_BUS_ADDRESS
-exec "$@"
+// fakeDBusDaemon "forks" a bus, a sleep, and prints its address and PID as
+// dbus-daemon --fork --print-address=1 --print-pid=1 does. The PID also
+// goes to $FAKE_DIR/bus.pid.
+const fakeDBusDaemon = `#!/bin/sh
+sleep 1000 </dev/null >/dev/null 2>&1 &
+echo $! >"$FAKE_DIR/bus.pid"
+echo unix:path=/fake/private-bus
+echo $!
 `
 
 const fakeFlatpak = `#!/bin/sh
@@ -173,7 +183,7 @@ func newEnv(t *testing.T, sh string) *env {
 	}
 	e.write("waypipe", fakeWaypipe)
 	e.write("fake-app", fakeApp)
-	e.write("dbus-run-session", fakeDBusRunSession)
+	e.write("dbus-daemon", fakeDBusDaemon)
 	e.write("flatpak", fakeFlatpak)
 	// No laptop to keep awake here.
 	e.write("systemd-inhibit", "#!/bin/sh\nexit 0\n")
@@ -385,6 +395,7 @@ func TestScriptEOFQuitsAppBeforeWaypipe(t *testing.T) {
 		if f := e.instanceFiles(); len(f) != 0 {
 			t.Errorf("left in the registry: %q", f)
 		}
+		e.busGone(t)
 	})
 }
 
@@ -420,6 +431,128 @@ func TestScriptQuitOverride(t *testing.T) {
 			t.Errorf("log = %q, want %q after waypipe", got, want)
 		}
 	})
+}
+
+// busGone checks that the isolated app's bus was stopped.
+func (e *env) busGone(t *testing.T) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(e.dir, "bus.pid"))
+	if err != nil {
+		t.Fatal("no bus was started:", err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	if !waitGone(pid, 3*time.Second) {
+		t.Errorf("the app's bus (PID %d) is still running", pid)
+	}
+}
+
+func waitGone(pid int, timeout time.Duration) bool {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if syscall.Kill(pid, 0) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func TestScriptStopWaitsForApp(t *testing.T) {
+	forEachShell(t, func(t *testing.T, e *env) {
+		// The app takes longer than its quit timeout, as when it asks
+		// whether to save.
+		s := e.start(App{Kind: KindCommand, Argv: []string{"fake-app"}, QuitTimeout: time.Second}, "FAKE_IGNORE_TERM=1")
+		s.waitFor(t, "pid=")
+		io.WriteString(s.stdin, StopLine)
+		select {
+		case <-s.exited:
+			t.Fatal("the script stopped waypipe before the app quit")
+		case <-time.After(2 * time.Second):
+		}
+		os.WriteFile(filepath.Join(e.dir, "quit"), nil, 0o644) // the user answers
+		if code := s.wait(t); code != 0 {
+			t.Errorf("exit = %d", code)
+		}
+		if got := e.logLines(); !slices.Contains(got, "app quit") || slices.Contains(got, "waypipe TERM") && slices.Index(got, "waypipe TERM") < slices.Index(got, "app quit") {
+			t.Errorf("log = %q; want the app to quit before waypipe is stopped", got)
+		}
+		e.busGone(t)
+	})
+}
+
+func TestScriptStopThenEOF(t *testing.T) {
+	forEachShell(t, func(t *testing.T, e *env) {
+		s := e.start(App{Kind: KindCommand, Argv: []string{"fake-app"}, QuitTimeout: time.Second}, "FAKE_IGNORE_TERM=1")
+		s.waitFor(t, "pid=")
+		io.WriteString(s.stdin, StopLine)
+		time.Sleep(1500 * time.Millisecond)
+		start := time.Now()
+		s.stdin.Close() // the connection goes while the app is still quitting
+		s.wait(t)
+		if d := time.Since(start); d < time.Second || d > 8*time.Second {
+			t.Errorf("the script ended %v after EOF; want the quit timeout (1s) plus waypipe's stop", d)
+		}
+		if got := e.logLines(); got[len(got)-1] != "waypipe TERM" {
+			t.Errorf("log = %q", got)
+		}
+		if f := e.instanceFiles(); len(f) != 0 {
+			t.Errorf("left in the registry: %q", f)
+		}
+	})
+}
+
+// TestScriptUserSystemd runs apps in scope units of the real user systemd,
+// in the real runtime directory, so set TETHER_TEST_USER_SYSTEMD=1 only
+// where that's fine (a test VM).
+func TestScriptUserSystemd(t *testing.T) {
+	if os.Getenv("TETHER_TEST_USER_SYSTEMD") == "" {
+		t.Skip("set TETHER_TEST_USER_SYSTEMD=1 to run apps in user systemd scopes")
+	}
+	rt := "/run/user/" + strconv.Itoa(os.Getuid())
+	for name, sh := range shells(t) {
+		newSDEnv := func(t *testing.T) *env {
+			e := newEnv(t, sh)
+			e.run = rt // where systemctl --user finds the manager
+			return e
+		}
+		app := App{Kind: KindCommand, Argv: []string{"fake-app"}, Key: "tether-test-" + name}
+		t.Run(name+"/detached app is tracked", func(t *testing.T) {
+			e := newSDEnv(t)
+			s := e.start(app, "FAKE_DAEMONIZE=1")
+			s.waitFor(t, "pid=")
+			select {
+			case <-s.exited:
+				t.Fatal("the script ended when the app detached")
+			case <-time.After(1500 * time.Millisecond):
+			}
+			if got := e.logLines(); !slices.ContainsFunc(got, func(l string) bool { return strings.HasPrefix(l, "app start") }) {
+				t.Fatalf("the detached app didn't start: %q", got)
+			}
+			s.stdin.Close()
+			s.wait(t)
+			if got := e.logLines(); !slices.Contains(got, "app saved") {
+				t.Errorf("the detached app wasn't quit cleanly: %q", got)
+			}
+			e.busGone(t)
+			for _, f := range e.instanceFiles() {
+				if strings.HasPrefix(f, app.Key) {
+					t.Errorf("left in the registry: %q", f)
+				}
+			}
+		})
+		t.Run(name+"/detached app quits", func(t *testing.T) {
+			e := newSDEnv(t)
+			s := e.start(app, "FAKE_DAEMONIZE=1")
+			s.waitFor(t, "pid=")
+			time.Sleep(time.Second)
+			os.WriteFile(filepath.Join(e.dir, "quit"), nil, 0o644)
+			if code := s.wait(t); code != 0 {
+				t.Errorf("exit = %d", code)
+			}
+			if got := e.logLines(); !slices.Contains(got, "app quit") {
+				t.Errorf("log = %q", got)
+			}
+			e.busGone(t)
+		})
+	}
 }
 
 func TestScriptMovedByUSR1(t *testing.T) {
