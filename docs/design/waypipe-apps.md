@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T3 are done; see "Findings from implementation" for where they differ from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The T0 spike is still to be done.
+> **Status: in progress.** T1–T4 are done, and T0 is partly done (see "T0 results", including the decisions for T5). "Findings from implementation" lists where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1330,8 +1330,15 @@ account), the lid switch (needs hardware), `dbus = "filtered"`, and wprs.
   `kate -b` stops Kate daemonizing. Apps that detach need either
   per-app knowledge (Kate/KWrite: add `-b`, e.g. from `app import`), or
   tracking by something that follows detached children, such as a
-  `systemd-run --user --scope` unit (cgroup) per app. **Decision
-  needed before T5.**
+  `systemd-run --user --scope` unit (cgroup) per app.
+
+  **Decision (for T5):** run each app in its own `systemd-run --user
+  --scope` unit and track it by the scope: "still running" means the
+  scope has processes, and stopping signals the scope. Under `isolated`,
+  start a `dbus-daemon` inside the scope in place of `dbus-run-session`,
+  so a detached app keeps its bus. Where the remote has no user systemd,
+  fall back to the current process-group tracking. `tether app import`
+  adds `-b` for Kate/KWrite either way.
 - **Under `dbus = "session"` a hand-off can be silent.** With a Kate
   already on the laptop's session bus, `kate -b file` hands the file to
   it (drawn on the laptop's screen) and then *blocks* until it's closed,
@@ -1347,7 +1354,10 @@ account), the lid switch (needs hardware), `dbus = "filtered"`, and wprs.
   nobody answers within `quit_timeout`, waypipe is stopped and the
   edits are lost. An explicit `tether app stop` should therefore wait
   for the app as long as it takes, like closing its window, and use the
-  timeout only when the connection is gone.
+  timeout only when the connection is gone. **Decision (for T5):** do
+  that.
+- **Default `dbus` mode. Decision:** `isolated`, given the silent
+  hand-off under `session` described above.
 - **A dropped connection loses unsaved work in Qt apps.** Kate aborted
   (KCrash) within 2s of the connection dying, and its swap file for the
   modified document was empty, so nothing was recoverable. The
