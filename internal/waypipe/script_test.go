@@ -239,6 +239,7 @@ func (e *env) start(a App, extraEnv ...string) *started {
 	s := &started{cmd: cmd, stdin: stdin, lines: make(chan string, 100), exited: make(chan struct{})}
 	go func() {
 		sc := bufio.NewScanner(stdout)
+		sc.Buffer(nil, 4<<20) // icon_b64 lines
 		for sc.Scan() {
 			s.lines <- sc.Text()
 		}

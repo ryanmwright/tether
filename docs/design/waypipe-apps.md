@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T6, T8 and T18 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T6, T8, T16 and T18 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1532,6 +1532,79 @@ That's one round trip and one place where the registry key is worked out
 - The tray dialog and TUI confirm box for the question: T9/T10, which
   don't exist yet. Both get `AppResult.Confirm`.
 - DataGrip by hand, and a Flatpak move (Flatpak isn't in the VM).
+
+## Findings from implementation (T16, 2026-12-11)
+
+Checked in the Plasma VM (Plasma 6, waypipe 0.11), with apps installed for
+the `laptop` user only.
+
+**Many apps don't need the fix.** Qt 6 and GTK 4 apps send their own window
+icon (the `xdg-toplevel-icon-v1` protocol), and waypipe 0.11 passes it
+through. KCalc, GNOME Calculator and GNOME Clocks showed their icons in the
+taskbar with no local entry, including Clocks, which Plasma had never seen
+before. **GTK 3 apps don't send one:** gedit showed the generic Wayland
+"W" icon without an entry, and its own icon with one. Java (JetBrains) and
+Electron apps probably behave like GTK 3; not checked. Plasma does match
+hidden (`NoDisplay=true`) entries.
+
+**The app_id depends on the toolkit**, so one `StartupWMClass` isn't
+enough:
+
+- Qt 6 and GTK 4 use the desktop file ID (`org.kde.kate`), even when the
+  file's `StartupWMClass` says otherwise (Kate's says `kate`, its X11
+  class).
+- GTK 3 uses the program's name (`gedit`, not `org.gnome.gedit`).
+- Toolbox's IDEs (`jetbrains-datagrip-a1b2.desktop`) need their
+  `StartupWMClass` (`jetbrains-datagrip`).
+
+So the main app_id is the desktop file ID when it's reverse-DNS, otherwise
+`StartupWMClass`, otherwise the ID. The other candidates (ID,
+`StartupWMClass`, program name) each get a hidden **alias entry**,
+`<entry>--<alias>.desktop`, with the same name, icon and `Exec`. An
+`app_id` set in the config is used alone. For a `command` app, the remote
+looks for a `.desktop` file whose `Exec` runs the same program (preferring
+one that isn't `NoDisplay`). The launch script's registry key follows the
+main app_id, so `command = ["kate"]` is now `org.kde.kate` there. That
+also makes Kate's D-Bus quit work without `app_id`.
+
+**How it's built**
+
+- The launch script got a resolve mode (`waypipe.App.Resolve`): it stops
+  after working out the app and reports `app_id=`, `app_id_alts=`,
+  `app_id_from=` (`config`, `desktop`, `flatpak` or `binary`), and the
+  icon: `icon_name=`, `icon_path=`, `icon_stamp=` and `icon_b64=`. The
+  daemon runs it before each launch (one extra round trip), writes the
+  entry and icon, then launches with the key it got.
+- **The icon stamp is `<mtime>:<real path>`, not the mtime**: every file
+  in the Nix store has mtime 1, but an update changes its path. The file
+  is sent only when the stamp differs from the cached one (and is at most
+  1 MiB). The icon lookup goes through hicolor, then breeze, in the XDG
+  data dirs and Flatpak exports, then `/usr/share/pixmaps`. An SVG beats the
+  largest PNG, and both hicolor's `48x48/apps` and breeze's `apps/48`
+  layouts are covered.
+- The cache is `$XDG_DATA_HOME/tether/icons/<host>/<profile>_<name>.svg|png`
+  with a `.stamp` beside it. It's keyed by app, not app_id, because the
+  daemon needs the stamp before it knows the app_id. If a local theme has
+  an icon of the same name, the entry uses the name (KCalc got Breeze's
+  `accessories-calculator`); otherwise the cached file. `icon` in the
+  config overrides both.
+- Entries: `tether-<profile>-<name>.desktop`, and
+  `tether-adhoc-<host>-<name>.desktop` for ad-hoc launches, removed when
+  the app ends. `Exec` runs `tether` by name if it's on PATH (so upgrades
+  don't break it), else the daemon binary's path. All entries are
+  `NoDisplay` for now; T9 makes the launcher ones visible. Apps on the
+  `local` host get none, since they're installed locally.
+- Every config load sweeps `tether-*.desktop` entries for apps no longer
+  in any profile and for ad-hoc apps not running. With
+  `defaults.desktop_entries = false` it sweeps them all and writes none.
+- `kbuildsycoca6 --noincremental` runs when an entry is new.
+- **Doctor** gets an `apps` section per app on the host, using the
+  resolve mode over the doctor's connection: fail when the app or a tool is
+  missing on the remote, warn when the app_id is a guess from the
+  program's name (with how to find the real one), ok with the app_id and
+  icon. This is part of T7.
+
+Not checked: a Flatpak and DataGrip (neither is in the VM).
 
 ## T0 results (partial, 2026-12-11)
 

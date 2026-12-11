@@ -65,6 +65,11 @@ type App struct {
 	Confirmed bool
 	Force     bool
 
+	// Resolve makes the script only report the app's app_id and icon (see
+	// Output), sending the icon file unless its stamp is KnownIconStamp.
+	Resolve        bool
+	KnownIconStamp string
+
 	Socket  string // the remote socket forwarded to this machine's client
 	Owner   string // this machine's hostname, for the registry
 	OwnerID string // this machine's ID (gpg.MachineID)
@@ -113,6 +118,8 @@ func (a App) Script() string {
 	set("move", cmp.Or(a.Move, "ask"))
 	set("confirmed", flag(a.Confirmed))
 	set("force", flag(a.Force))
+	set("resolve", flag(a.Resolve))
+	set("known_stamp", a.KnownIconStamp)
 	timeout := a.QuitTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -149,6 +156,10 @@ func (a App) Command() string { return remotesh.Command("tether-app", a.Script()
 // StopLine, written to the launch script's stdin, asks it to stop the app.
 const StopLine = "stop\n"
 
+// NoIconData, as KnownIconStamp, asks a Resolve run for the icon's name,
+// path and stamp, but not the file.
+const NoIconData = "-"
+
 func flag(b bool) string {
 	if b {
 		return "1"
@@ -178,6 +189,15 @@ type Output struct {
 	Found      string
 	FoundOwner string // the machine showing it, for "other" (or running it, for a registered "native")
 	FoundPIDs  []int
+
+	// From a Resolve run: the window's app_id, where it came from ("config",
+	// "desktop", "flatpak" or "binary": the command's name, a guess), and
+	// the icon: its Icon= name, file and stamp, and the file in base64 if
+	// the stamp is new.
+	AppID, AppIDFrom string
+	// AppIDAlts are other app_ids the window may have: toolkits differ.
+	AppIDAlts                              []string
+	IconName, IconPath, IconStamp, IconB64 string
 }
 
 // ParseLine adds one line of the script's output to o. It reports whether
@@ -205,6 +225,20 @@ func (o *Output) ParseLine(line string) bool {
 		o.MovedTo = v
 	case "found":
 		o.Found = v
+	case "app_id":
+		o.AppID = v
+	case "app_id_alts":
+		o.AppIDAlts = strings.Fields(v)
+	case "app_id_from":
+		o.AppIDFrom = v
+	case "icon_name":
+		o.IconName = v
+	case "icon_path":
+		o.IconPath = v
+	case "icon_stamp":
+		o.IconStamp = v
+	case "icon_b64":
+		o.IconB64 = v
 	case "found_owner":
 		o.FoundOwner = v
 	case "found_pids":

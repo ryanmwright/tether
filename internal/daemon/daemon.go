@@ -24,12 +24,14 @@ import (
 
 	"github.com/ryanmwright/tether/internal/api"
 	"github.com/ryanmwright/tether/internal/config"
+	"github.com/ryanmwright/tether/internal/desktop"
 	"github.com/ryanmwright/tether/internal/forward"
 	"github.com/ryanmwright/tether/internal/gpg"
 	"github.com/ryanmwright/tether/internal/kube"
 	"github.com/ryanmwright/tether/internal/mount"
 	"github.com/ryanmwright/tether/internal/netwatch"
 	"github.com/ryanmwright/tether/internal/openssh"
+	"github.com/ryanmwright/tether/internal/paths"
 	"github.com/ryanmwright/tether/internal/rpc"
 	"github.com/ryanmwright/tether/internal/usbip"
 )
@@ -73,6 +75,7 @@ type Daemon struct {
 	adhocHosts map[string]config.Host            // hosts added at runtime, not in the config
 	home       string                            // for ~ in local mount paths
 	kubectl    bool                              // kubectl is installed here: offer the built-in local host (also offered for profiles on it)
+	desktop    desktop.Dirs                      // where apps' .desktop entries and icons go
 	autoSeen   map[string]bool                   // "host/x", "profile/x" -> autoconnect as last applied
 	sessions   map[string]*sessionHandle
 	usb        *localUSB
@@ -128,6 +131,7 @@ func Run(ctx context.Context, opts Options) error {
 		d.mu.Unlock()
 	})
 	d.home, _ = os.UserHomeDir()
+	d.desktop = desktop.DirsIn(paths.DataHome())
 	_, noKubectl := exec.LookPath("kubectl")
 	d.kubectl = noKubectl == nil
 	d.recent = loadRecent(opts.RecentFile)
@@ -267,6 +271,7 @@ func (d *Daemon) reload() error {
 		return err
 	}
 	d.applyConfig(cfg)
+	d.sweepEntries()
 	d.mu.Unlock()
 	d.log.Info("config loaded", "hosts", len(cfg.Hosts), "profiles", len(cfg.Profiles))
 	d.notify()
@@ -358,6 +363,7 @@ func (d *Daemon) startSession(name string) {
 	s := newSession(name, ctlPath, d.opts.SSH, d.usb, d.log, d.notify)
 	s.keys = d.keys
 	s.runDir = filepath.Dir(d.opts.SocketPath)
+	s.desktop = d.desktop
 	s.gpgID = d.opts.GPGMachine
 	if s.gpgID == "" {
 		s.gpgID = gpg.MachineID()
@@ -379,7 +385,8 @@ func (d *Daemon) recompute() {
 		w := want{backoff: d.cfg.Defaults.ReconnectBackoff, checkTargets: d.cfg.Defaults.CheckTargets,
 			forwards: map[string]wantForward{}, mounts: map[string]wantMount{}, usb: map[string]wantUSB{},
 			authKeys: map[string]wantAuthKey{}, apps: map[string]wantApp{},
-			waypipe: d.cfg.Defaults.Waypipe, waypipeArgs: d.cfg.Defaults.WaypipeArgs, title: host.DisplayName}
+			waypipe: d.cfg.Defaults.Waypipe, waypipeArgs: d.cfg.Defaults.WaypipeArgs, title: host.DisplayName,
+			desktopEntries: d.cfg.Defaults.DesktopEntries}
 		wanted := d.upHosts[name]
 		for _, pname := range slices.Sorted(maps.Keys(d.active)) {
 			p := d.cfg.Profiles[pname]

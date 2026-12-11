@@ -16,6 +16,7 @@ import (
 
 	"github.com/ryanmwright/tether/internal/api"
 	"github.com/ryanmwright/tether/internal/config"
+	"github.com/ryanmwright/tether/internal/desktop"
 	"github.com/ryanmwright/tether/internal/forward"
 	"github.com/ryanmwright/tether/internal/gpg"
 	"github.com/ryanmwright/tether/internal/kube"
@@ -49,6 +50,8 @@ type want struct {
 	waypipe     string
 	waypipeArgs []string
 	title       string
+	// desktopEntries: write .desktop entries for apps (their taskbar icons).
+	desktopEntries bool
 	// checkTargets checks that forwards' targets answer.
 	checkTargets bool
 }
@@ -104,6 +107,7 @@ type session struct {
 	gpgID     string        // this machine's name in remote gpg socket paths
 	runDir    string        // the daemon's runtime directory: waypipe sockets, app logs
 	owner     string        // this machine's hostname, for remote app registries
+	desktop   desktop.Dirs  // where apps' .desktop entries and icons go
 
 	mu             sync.Mutex
 	want           want

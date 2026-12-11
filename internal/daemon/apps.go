@@ -320,31 +320,14 @@ func (s *session) startApp(ctx context.Context, m *openssh.Master, w want, rt *a
 	} else if remote, err = s.ensureAppTransport(ctx, m, w, rt, l.display, l.runtimeDir); err != nil {
 		return nil, err
 	}
-	a := l.app
-	wa := waypipe.App{
-		Kind:        waypipe.KindCommand,
-		Argv:        slices.Concat(a.Command, a.Args),
-		Key:         a.AppID,
-		Env:         a.Env,
-		DBus:        string(a.DBusMode()),
-		NoPortal:    a.PortalMode() == config.PortalNone,
-		Quit:        a.Quit,
-		QuitTimeout: a.QuitTimeoutOrDefault(),
-		WaypipeArgs: slices.Concat(w.waypipeArgs, a.WaypipeArgs),
-		Native:      native,
-		Display:     display,
-		Move:        string(cmp.Or(l.move, config.MoveNever)),
-		Confirmed:   l.confirm,
-		Force:       l.force,
-		Socket:      remote,
-		Owner:       s.owner,
-		OwnerID:     s.gpgID,
-	}
-	switch {
-	case a.Flatpak != "":
-		wa.Kind, wa.Target, wa.Argv = waypipe.KindFlatpak, a.Flatpak, a.Args
-	case a.DesktopEntry != "":
-		wa.Kind, wa.Target, wa.Argv = waypipe.KindDesktopEntry, a.DesktopEntry, a.Args
+	wa := appScript(l.app, w)
+	wa.Native, wa.Display, wa.Socket, wa.Owner, wa.OwnerID = native, display, remote, s.owner, s.gpgID
+	wa.Move, wa.Confirmed, wa.Force = string(cmp.Or(l.move, config.MoveNever)), l.confirm, l.force
+	if !native && w.desktopEntries {
+		// Before the app starts, so its window finds its taskbar icon.
+		if key := s.prepareEntry(ctx, m, w, l, wa); key != "" && wa.Key == "" {
+			wa.Key = key
+		}
 	}
 
 	logPath, logFile, err := s.openAppLog(l)
@@ -416,6 +399,29 @@ func (s *session) startApp(ctx context.Context, m *openssh.Master, w want, rt *a
 		poke(s.appDied)
 	}()
 	return p, nil
+}
+
+// appScript is how the launch script runs a, before the parts that depend
+// on the launch.
+func appScript(a config.App, w want) waypipe.App {
+	wa := waypipe.App{
+		Kind:        waypipe.KindCommand,
+		Argv:        slices.Concat(a.Command, a.Args),
+		Key:         a.AppID,
+		Env:         a.Env,
+		DBus:        string(a.DBusMode()),
+		NoPortal:    a.PortalMode() == config.PortalNone,
+		Quit:        a.Quit,
+		QuitTimeout: a.QuitTimeoutOrDefault(),
+		WaypipeArgs: slices.Concat(w.waypipeArgs, a.WaypipeArgs),
+	}
+	switch {
+	case a.Flatpak != "":
+		wa.Kind, wa.Target, wa.Argv = waypipe.KindFlatpak, a.Flatpak, a.Args
+	case a.DesktopEntry != "":
+		wa.Kind, wa.Target, wa.Argv = waypipe.KindDesktopEntry, a.DesktopEntry, a.Args
+	}
+	return wa
 }
 
 // nativeDisplay is the socket of the Wayland display a native app goes on:
@@ -528,6 +534,7 @@ func (s *session) reapApps(m *openssh.Master, rt *appRuntime) {
 					st.failures = append(st.failures, time.Now())
 				})
 				delete(rt.procs, id)
+				s.dropAdhocEntry(id)
 			}
 			rt.client = nil
 			s.stopAppTransport(m, rt)
@@ -541,6 +548,7 @@ func (s *session) reapApps(m *openssh.Master, rt *appRuntime) {
 			continue
 		}
 		delete(rt.procs, id)
+		s.dropAdhocEntry(id)
 		if droppedWithConnection(m, p) {
 			s.updateApp(id, func(st *appState) {
 				st.state, st.err, st.restartable = api.AppLost, "connection lost", true
@@ -642,6 +650,7 @@ func (s *session) closeApps(m *openssh.Master, rt *appRuntime) {
 	}
 	for id := range rt.procs {
 		s.updateApp(id, func(st *appState) { st.state, st.restartable = api.AppExited, false })
+		s.dropAdhocEntry(id)
 	}
 	clear(rt.procs)
 	clear(rt.autostarts)
@@ -657,6 +666,7 @@ func (s *session) loseApps(rt *appRuntime) {
 		s.updateApp(id, func(st *appState) {
 			st.state, st.err, st.restartable = api.AppLost, "connection lost", true
 		})
+		s.dropAdhocEntry(id)
 	}
 	clear(rt.procs)
 	clear(rt.autostarts) // autostart again after reconnecting

@@ -41,7 +41,13 @@ type doctor struct {
 	usbHelper      func(context.Context) (int, error)
 	authKeys       []config.AuthorizedKey // keys lent to the host, File absolute
 	ssh            openssh.Options        // for reading lent keys from other machines
+	apps           []doctorApp            // the profiles' apps on the host
 	checks         []api.Check
+}
+
+type doctorApp struct {
+	id  string
+	app config.App
 }
 
 func (dr *doctor) add(section, name string, status api.CheckStatus, detail, fix string) {
@@ -102,6 +108,13 @@ func (d *Daemon) handleDoctor(ctx context.Context, params json.RawMessage) (any,
 		}
 		for _, pname := range slices.Sorted(maps.Keys(d.cfg.Profiles)) {
 			if prof := d.cfg.Profiles[pname]; prof.Host == p.Host {
+				for _, a := range prof.Apps {
+					dr.apps = append(dr.apps, doctorApp{id: a.ID(pname), app: a})
+				}
+			}
+		}
+		for _, pname := range slices.Sorted(maps.Keys(d.cfg.Profiles)) {
+			if prof := d.cfg.Profiles[pname]; prof.Host == p.Host {
 				keys := profileAuthKeys(prof, d.home)
 				for _, id := range slices.Sorted(maps.Keys(keys)) {
 					dr.authKeys = append(dr.authKeys, keys[id].src)
@@ -139,6 +152,7 @@ func (d *Daemon) handleDoctor(ctx context.Context, params json.RawMessage) (any,
 		dr.add("connection", "connect", api.CheckOK, "connected to "+dr.dest, "")
 	}
 	dr.checkRemote(ctx, m)
+	dr.checkApps(ctx, m)
 	return api.DoctorResult{Host: p.Host, Checks: dr.checks}, nil
 }
 

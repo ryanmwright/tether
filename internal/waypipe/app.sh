@@ -20,6 +20,8 @@
 #   confirmed    1 if the user said to move it here; force 1 to kill it if it
 #                won't quit in time
 #   display      for native: the WAYLAND_DISPLAY to show it on, if not inherited
+#   resolve      1 to only report the app_id and icon (see "resolve" below);
+#                known_stamp is the icon stamp tether has already
 # and the functions app_env and quit_cmd, and puts the app's words (command
 # and args, or just args) in "$@".
 #
@@ -99,7 +101,7 @@ find_desktop() {
 	return 1
 }
 
-wmclass=
+wmclass='' icon='' entry_file=''
 case $kind in
 command)
 	command -v "$1" >/dev/null 2>&1 || die 4 "$1 not found on the remote"
@@ -108,12 +110,14 @@ flatpak)
 	;;
 desktop_entry)
 	file=$(find_desktop "$target") || die 4 "$target.desktop not found on the remote"
+	entry_file=$file
 	parsed=$(awk "$desktop_awk" "$file") || die 4 "can't read $file"
 	exec_words=
 	while IFS= read -r line; do
 		case $line in
 		"exec "*) exec_words=${line#exec } ;;
 		"wmclass "*) wmclass=${line#wmclass } ;;
+		"icon "*) icon=${line#icon } ;;
 		esac
 	done <<EOF
 $parsed
@@ -123,16 +127,200 @@ EOF
 	;;
 esac
 
+# desktop_dirs prints the directories that hold .desktop files, in XDG order.
+desktop_dirs() {
+	old_ifs=$IFS
+	IFS=:
+	for d in ${XDG_DATA_HOME:-$HOME/.local/share} ${XDG_DATA_DIRS:-/usr/local/share:/usr/share} \
+		"$HOME/.local/share/flatpak/exports/share" /var/lib/flatpak/exports/share; do
+		[ -n "$d" ] && [ -d "$d/applications" ] && printf '%s\n' "$d/applications"
+	done
+	IFS=$old_ifs
+}
+
+# entry_for_command prints "<file>\t<StartupWMClass>\t<Icon>" for the
+# .desktop file whose Exec runs command $1, preferring one that's shown in
+# menus: how a command app finds its app_id and icon.
+entry_for_command() {
+	set +f
+	files=
+	for d in $(desktop_dirs); do
+		for f in "$d"/*.desktop; do
+			[ -f "$f" ] && files="$files$f
+"
+		done
+	done
+	set -f
+	[ -n "$files" ] || return 1
+	old_ifs=$IFS
+	IFS='
+'
+	awk -v want="${1##*/}" '
+function flush() {
+	if (file == "" || base != want) return
+	r = file "\t" wm "\t" ic
+	if (!nd && vis == "") vis = r
+	if (any == "") any = r
+}
+FNR == 1 { flush(); file = FILENAME; g = ""; base = ""; wm = ""; ic = ""; nd = 0; split("", seen) }
+{ sub(/\r$/, "") }
+/^[ \t]*\[/ { g = $0; gsub(/^[ \t]+|[ \t]+$/, "", g); next }
+g != "[Desktop Entry]" { next }
+{
+	eq = index($0, "=")
+	if (eq == 0) next
+	k = substr($0, 1, eq - 1); sub(/[ \t]+$/, "", k)
+	v = substr($0, eq + 1); sub(/^[ \t]+/, "", v)
+	if (k in seen) next
+	seen[k] = 1
+	if (k == "Exec") { split(v, w, /[ \t]+/); b = w[1]; gsub(/"/, "", b); sub(/.*\//, "", b); base = b }
+	else if (k == "StartupWMClass") wm = v
+	else if (k == "Icon") ic = v
+	else if ((k == "NoDisplay" || k == "Hidden") && v == "true") nd = 1
+}
+END { flush(); if (vis != "") print vis; else if (any != "") print any }
+' $files 2>/dev/null
+	IFS=$old_ifs
+}
+
+# pick_app_id prints the Wayland app_id of the app in desktop file ID $1,
+# whose StartupWMClass is $2. Native Wayland apps (Qt, GTK) use their
+# desktop file ID, which is reverse-DNS (org.kde.kate), whatever its
+# StartupWMClass says (kate, the X11 class); otherwise StartupWMClass is the
+# better guess (Toolbox's jetbrains-datagrip-a1b2 has jetbrains-datagrip).
+pick_app_id() {
+	case $1 in
+	*.*.*) printf '%s\n' "$1" ;;
+	*) printf '%s\n' "${2:-$1}" ;;
+	esac
+}
+
+app_id_from=config
 if [ -z "$key" ]; then
 	case $kind in
-	flatpak) key=$target ;;
-	desktop_entry) key=${wmclass:-$target} ;;
-	*) key=${1##*/} ;;
+	flatpak)
+		key=$target app_id_from=flatpak
+		if f=$(find_desktop "$target"); then
+			entry_file=$f
+			icon=$(awk "$desktop_awk" "$f" 2>/dev/null | sed -n 's/^icon //p' | sed -n 1p)
+		fi
+		;;
+	desktop_entry) key=$(pick_app_id "$target" "$wmclass") app_id_from=desktop ;;
+	*)
+		key=${1##*/} app_id_from=binary
+		tab=$(printf '\t')
+		if found=$(entry_for_command "$1") && [ -n "$found" ]; then
+			entry_file=${found%%"$tab"*}
+			rest=${found#*"$tab"}
+			wmclass=${rest%%"$tab"*}
+			icon=${rest#*"$tab"}
+			id=${entry_file##*/}
+			key=$(pick_app_id "${id%.desktop}" "$wmclass") app_id_from=desktop
+		fi
+		;;
 	esac
 fi
+app_id=$key
 key=$(printf '%s' "$key" | tr -c 'A-Za-z0-9._-' _)
 case $key in .* | '') key=_$key ;; esac
 say "key=$key"
+
+# --- resolve: what the app's local .desktop entry needs -------------------
+#
+# With resolve set, the script stops here, after reporting the app_id (the
+# Wayland app_id the window will have, for StartupWMClass), where it came
+# from, and its icon: the Icon= name, the file, a stamp that changes when the
+# file does, and the file itself (base64, up to 1 MiB) unless the stamp is
+# known_stamp, which tether already has.
+
+# icon_file prints the file of icon $1: an absolute path as it is, or a name
+# looked up in the hicolor theme, then breeze, then pixmaps, preferring an
+# SVG to the largest PNG.
+icon_file() {
+	case $1 in
+	'') return 1 ;;
+	/*)
+		[ -r "$1" ] && printf '%s\n' "$1"
+		return
+		;;
+	esac
+	set +f
+	old_ifs=$IFS
+	IFS=:
+	dirs="${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+	dirs="$dirs:$HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share"
+	best='' best_size=0
+	for theme in hicolor breeze; do
+		for d in $dirs; do
+			t=$d/icons/$theme
+			[ -n "$d" ] && [ -d "$t" ] || continue
+			# hicolor puts sizes first (48x48/apps), breeze categories (apps/48).
+			for p in "$t/scalable/apps/$1.svg" "$t"/apps/*/"$1".svg; do
+				[ -r "$p" ] && { best=$p; break 3; }
+			done
+			for p in "$t"/*/apps/"$1".png; do
+				[ -r "$p" ] || continue
+				s=${p%/apps/*}
+				s=${s##*/}
+				s=${s%%[!0-9]*}
+				[ "${s:-0}" -gt "$best_size" ] && best=$p best_size=$s
+			done
+		done
+		[ -n "$best" ] && break
+	done
+	IFS=$old_ifs
+	if [ -z "$best" ]; then
+		for p in "/usr/share/pixmaps/$1.svg" "/usr/share/pixmaps/$1.png"; do
+			[ -r "$p" ] && { best=$p; break; }
+		done
+	fi
+	set -f
+	[ -n "$best" ] && printf '%s\n' "$best"
+}
+
+resolve_icon() {
+	say "icon_name=$icon"
+	p=$(icon_file "$icon") && [ -n "$p" ] || return 0
+	# The real path changes when a Nix package is updated, whose files all
+	# have the same mtime.
+	stamp="$(stat -L -c %Y "$p" 2>/dev/null || date -r "$p" +%s 2>/dev/null):$(readlink -f "$p" 2>/dev/null || printf '%s' "$p")"
+	say "icon_path=$p"
+	say "icon_stamp=$stamp"
+	# "-": only the stamp is wanted.
+	[ "$stamp" = "$known_stamp" ] || [ "$known_stamp" = - ] && return 0
+	size=$(wc -c <"$p" 2>/dev/null) || return 0
+	[ "$((size))" -le 1048576 ] || return 0
+	say "icon_b64=$(base64 <"$p" | tr -d '\n')"
+}
+
+# app_id_alts prints the other app_ids the window may have, space-separated:
+# toolkits differ (GTK 3 uses the program's name, gedit, where its desktop
+# file is org.gnome.gedit), so tether matches them all.
+app_id_alts() {
+	[ "$app_id_from" = config ] && return 0
+	alts=
+	bin=
+	case $kind in
+	flatpak) ;;
+	*) [ "${1##*/}" = flatpak ] || bin=${1##*/} ;;
+	esac
+	id=
+	[ -n "$entry_file" ] && id=${entry_file##*/} && id=${id%.desktop}
+	for c in "$id" "$wmclass" "$bin"; do
+		[ -n "$c" ] && [ "$c" != "$app_id" ] || continue
+		case " $alts " in *" $c "*) continue ;; esac
+		alts="$alts $c"
+	done
+	printf '%s\n' "${alts# }"
+}
+
+if [ -n "$resolve" ]; then
+	say "app_id=$app_id"
+	say "app_id_alts=$(app_id_alts "$@")"
+	say "app_id_from=$app_id_from"
+	resolve_icon
+	exit 0
+fi
 
 # What the move check looks for among running processes: the command (as
 # the desktop entry resolved it), or the Flatpak's app ID.

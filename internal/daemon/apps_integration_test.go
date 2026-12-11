@@ -28,6 +28,7 @@ type appHarness struct {
 	*sshHarness
 	fake    *waypipetest.Fake
 	remote  string // the remote's XDG_RUNTIME_DIR
+	data    string // this machine's XDG_DATA_HOME
 	display string // WAYLAND_DISPLAY here
 }
 
@@ -43,9 +44,13 @@ func startWithApps(t *testing.T, extraTOML string) *appHarness {
 	// The remote gets the fakes, and a runtime directory of its own: no user
 	// systemd there, so apps are tracked by process group.
 	path := strings.ReplaceAll(os.Getenv("PATH"), "'", "")
+	// Its .desktop files and icons are under remote/data and remote/sys.
 	srv := sshtest.StartWithConfig(t, fmt.Sprintf(
-		`ForceCommand env -u DBUS_SESSION_BUS_ADDRESS -u WAYLAND_DISPLAY PATH='%s' XDG_RUNTIME_DIR='%s' /bin/sh -c "$SSH_ORIGINAL_COMMAND"`,
-		path, remote))
+		`ForceCommand env -u DBUS_SESSION_BUS_ADDRESS -u WAYLAND_DISPLAY PATH='%s' XDG_RUNTIME_DIR='%s' XDG_DATA_HOME='%s/data' XDG_DATA_DIRS='%s/sys' /bin/sh -c "$SSH_ORIGINAL_COMMAND"`,
+		path, remote, remote, remote))
+	// This machine's .desktop entries and icon cache.
+	localData := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", localData)
 
 	local, err := os.MkdirTemp("", "tether-wl-")
 	if err != nil {
@@ -67,7 +72,7 @@ func startWithApps(t *testing.T, extraTOML string) *appHarness {
 	})
 	return &appHarness{
 		sshHarness: &sshHarness{harness: h, srv: srv, c: h.client(t)},
-		fake:       fake, remote: remote, display: display,
+		fake:       fake, remote: remote, display: display, data: localData,
 	}
 }
 
