@@ -122,9 +122,7 @@ func newAppRunCmd(g *globalFlags) *cobra.Command {
 			if q := res.Confirm; q != nil {
 				if n != nil {
 					actx, cancel := context.WithTimeout(ctx, askTimeout)
-					// The first sentence says where it is; the rest is the question.
-					summary, body, _ := strings.Cut(q.Message, ". ")
-					ok, err := n.Ask(actx, tray.Notice{Key: "app-run", Summary: strings.TrimSuffix(summary, "."), Body: body, Button: "Move it here"})
+					ok, err := tray.AskMove(actx, n, *q)
 					cancel()
 					if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 						return err

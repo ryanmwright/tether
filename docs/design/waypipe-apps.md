@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T9, T12, T13, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T10, T12, T13, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1025,7 +1025,7 @@ can reuse it.
 - **Deps**: T16. **Done**: the entry shows up in the KDE launcher with the
   right icon and launches the app.
 
-**T10. Tray**
+**T10. Tray** (done; see "Findings from implementation (T10)")
 - In `menu.go`, add an Apps submenu per host with stable IDs (`:app:`) and
   launch clicks that pass the display.
 - In `notify.go`, notify on `failed` and `lost`.
@@ -1774,6 +1774,32 @@ to the old behaviour.
 
 **Not checked**: a Flatpak and DataGrip (neither is in the VM), a desktop
 other than Plasma.
+
+## Findings from implementation (T10, 2026-12-11)
+
+- **Apps submenu** under each host that has apps (`host:<name>:apps`,
+  items `host:<name>:apps:<app ID>`). Each line has a state mark like the
+  rest of the menu (● running, ◌ starting or quitting, ○ not running,
+  ✕ failed or lost, ◑ elsewhere) and `AppStatus.Detail()`, not a check
+  mark. A profile's app that isn't running starts with a click. A running
+  one opens a submenu with **Quit** (`app.stop`), so a stray click doesn't
+  close an IDE. A quitting app and an ad-hoc app that ended can't be
+  clicked (an ad-hoc launch's env and flags aren't in the status). The
+  submenu shows what the status has: apps of active profiles, and ad-hoc
+  ones. Inactive profiles' apps are in the launcher (T9).
+- **Launching** is a local action: the tray sends its own
+  `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`. When the app is open elsewhere
+  it asks with `tray.AskMove` (the notification `app run --notify` uses,
+  now shared), or a kdialog/zenity yes/no without a notification service.
+- **Notices**: a *running* app turning `failed` (with a "Run again" button
+  for a profile's app). A launch that fails isn't noticed here: whoever
+  launched it reports it already, so the tray's own clicks would say it
+  twice. Apps turning `lost` make **one** notice per host ("Dev Box:
+  connection lost, Kate, Meld closed"), sent at once, unlike the host's
+  own connection notice, which waits out a grace period, because the
+  windows vanish at once.
+- Not checked by hand in the Plasma VM; `TestBuildApps` and `TestChanges`
+  cover it.
 
 ## Findings from implementation (T12, 2026-12-11)
 

@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,7 +25,8 @@ type Notice struct {
 }
 
 // Changes lists what's worth telling the user between two snapshots:
-// forwards, mounts or USB devices failing, and which machine's keys gpg on
+// forwards, mounts, USB devices or running apps failing, apps closed by a
+// lost connection or moved to another machine, and which machine's keys gpg on
 // a host uses, with a button to use this one's. Hosts' connections are
 // connAlerts' job.
 func Changes(prev, cur api.Status) []Notice {
@@ -92,12 +94,31 @@ func Changes(prev, cur api.Status) []Notice {
 		for _, a := range old.Apps {
 			oldApp[a.ID] = a
 		}
+		var lost []string
 		for _, a := range h.Apps {
-			if a.State == api.AppElsewhere && oldApp[a.ID].State != api.AppElsewhere {
+			was := oldApp[a.ID].State
+			switch {
+			case a.State == was:
+			case a.State == api.AppElsewhere:
 				// e.g. "Kate: moved to office-laptop"
 				notices = append(notices, Notice{Key: key + ":app:" + a.ID, Summary: a.Title() + ": " + a.Detail(),
 					Body: "Run it here again to bring it back."})
+			case a.State == api.AppFailed && was == api.AppRunning:
+				// A launch that fails is told to whoever launched it.
+				n := Notice{Key: key + ":app:" + a.ID, Summary: h.Title() + ": " + a.Title() + " failed", Body: a.Detail()}
+				if a.Profile != "" {
+					n.Button, n.Action = "Run again", appRunAction(a)
+				}
+				notices = append(notices, n)
+			case a.State == api.AppLost:
+				lost = append(lost, a.Title())
 			}
+		}
+		// One notice for the windows a dropped connection took away.
+		if len(lost) > 0 {
+			notices = append(notices, Notice{Key: key + ":apps-lost",
+				Summary: fmt.Sprintf("%s: connection lost, %s closed", h.Title(), strings.Join(lost, ", ")),
+				Body:    "Apps set to restart open again when it reconnects."})
 		}
 	}
 	return notices
@@ -351,3 +372,15 @@ func (n *Notifier) Ask(ctx context.Context, notice Notice) (bool, error) {
 }
 
 func (n *Notifier) Close() error { return n.conn.Close() }
+
+// askTimeout is how long a move question waits for an answer.
+const askTimeout = 2 * time.Minute
+
+// AskMove asks, as a notification, whether to move an app that is open on
+// another machine here (q from api.AppResult.Confirm). It waits up to
+// ctx's deadline; false is no, a dismissed notice, or no answer in time.
+func AskMove(ctx context.Context, n *Notifier, q api.AppConfirm) (bool, error) {
+	// The first sentence says where it is; the rest is the question.
+	summary, body, _ := strings.Cut(q.Message, ". ")
+	return n.Ask(ctx, Notice{Key: "app-run", Summary: strings.TrimSuffix(summary, "."), Body: body, Button: "Move it here"})
+}

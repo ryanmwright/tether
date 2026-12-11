@@ -270,6 +270,9 @@ func (t *tray) run(a *Action) {
 	case localConnectPrompt:
 		t.report("connect", t.connectPrompt())
 		return
+	case localAppRun:
+		t.report(a.Done, t.runApp(a.Params.(api.AppRunParams)))
+		return
 	}
 	t.report(a.Done, t.call(a.Method, a.Params))
 }
@@ -288,6 +291,46 @@ func (t *tray) callResult(method string, params, result any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
 	return c.Call(ctx, method, params, result)
+}
+
+// runApp runs an app on this display. If it's open on another machine it
+// asks first, with a notification (or a dialog without one), and moves it
+// here on yes.
+func (t *tray) runApp(p api.AppRunParams) error {
+	p.WaylandDisplay, p.RuntimeDir = os.Getenv("WAYLAND_DISPLAY"), os.Getenv("XDG_RUNTIME_DIR")
+	var res api.AppResult
+	if err := t.callResult(api.MethodAppRun, p, &res); err != nil {
+		return err
+	}
+	q := res.Confirm
+	if q == nil {
+		return nil
+	}
+	var yes bool
+	switch {
+	case t.notifier != nil:
+		ctx, cancel := context.WithTimeout(context.Background(), askTimeout)
+		defer cancel()
+		var err error
+		if yes, err = AskMove(ctx, t.notifier, *q); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+	case dialogTool() != "":
+		yes = yesNoDialog(q.Message, "Move it here")
+	default:
+		return fmt.Errorf("%s; run `tether app run --yes %s/%s` to move it here", q.Message, p.Profile, p.App)
+	}
+	if !yes {
+		return nil
+	}
+	p.Confirm = true
+	if err := t.callResult(api.MethodAppRun, p, &res); err != nil {
+		return err
+	}
+	if res.Confirm != nil {
+		return errors.New("still open elsewhere: " + res.Confirm.Message)
+	}
+	return nil
 }
 
 // addPrompt asks, with the desktop's dialogs, for what's needed to add kind
@@ -609,6 +652,20 @@ func inputDialog(text, initial string) (answer string, ok bool) {
 		return "", false
 	}
 	return runDialog(argv)
+}
+
+// yesNoDialog asks a question; true when the answer is yes.
+func yesNoDialog(text, yes string) bool {
+	var argv []string
+	switch dialogTool() {
+	case "kdialog":
+		argv = []string{"kdialog", "--title", "tether", "--yes-label", yes, "--no-label", "Cancel", "--yesno", text}
+	case "zenity":
+		argv = []string{"zenity", "--question", "--title=tether", "--ok-label=" + yes, "--cancel-label=Cancel", "--text=" + text}
+	default:
+		return false
+	}
+	return exec.Command(argv[0], argv[1:]...).Run() == nil
 }
 
 // listDialog picks one of items, returning its index.
