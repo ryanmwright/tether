@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T13, T15, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: done, apart from the optional tasks.** T1–T16 and T18 are done, and T0 is partly done (see "T0 results"). T17, T19 and T20 are optional and not started. The "Findings from implementation" sections list where the code differs from this design. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -310,7 +310,7 @@ set.
 `defaults.waypipe_args` (default `["--compress=lz4"]`). Documented options:
 
 - `--compress=zstd=5` for a slow WAN.
-- `--video=hw` (VAAPI) for video-heavy apps.
+- `--video=h264,hw` (VAAPI) for video-heavy apps. A bare `--video=hw` doesn't pick a codec (T3).
 - `--no-gpu` if the remote GPU causes trouble.
 
 Per-app `waypipe_args` are added after the defaults.
@@ -1182,7 +1182,7 @@ can reuse it.
   from the laptop's local session, re-attach after a disconnect), with
   native Wayland windows.
 
-**T14. Docs**
+**T14. Docs** (done; see "Findings from implementation (T14)")
 - README: the "Remote apps (waypipe)" section, config table rows, CLI
   section, the Teams/Slack/screen sharing note and troubleshooting.
 - PLAN.md: the Phase 9 entry and a feature-mechanics subsection.
@@ -1774,6 +1774,21 @@ to the old behaviour.
 
 **Not checked**: a Flatpak and DataGrip (neither is in the VM), a desktop
 other than Plasma.
+
+## Findings from implementation (T14, 2026-12-11)
+
+- README: a "Remote apps (waypipe)" section (kinds of apps, one copy per
+  app and the `local` host, connection drops, launcher entries and icons,
+  D-Bus and file dialogs, setting up both sides, Teams/Slack, performance,
+  troubleshooting), the `[[profiles.NAME.apps]]` and `defaults` rows in the
+  config reference, and the apps parts of the TUI, tray, CLI and paths
+  sections. Every config key and `tether app` flag in the code is in it.
+  The example `doctor` output is from the Plasma VM.
+- The README says `--video=h264,hw`, not `--video=hw` (T3), and so does
+  "Performance defaults" above now.
+- PLAN.md: Phase 9 marked done, with T17, T19 and T20 listed as not
+  built; feature mechanics "6. Remote apps"; the decisions table, the
+  architecture sketch and the project layout.
 
 ## Findings from implementation (T15, 2026-12-11)
 
