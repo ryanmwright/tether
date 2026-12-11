@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T6 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T6 and T8 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1404,6 +1404,32 @@ on both left nothing on the laptop.
   move on to a newer run's file.
 - `tether app ls` and the APPS table in `tether status` show ID, host,
   source (profile or `ad-hoc`), state and `AppStatus.Detail()`.
+
+## Findings from implementation (T8, 2026-12-11)
+
+- **Home Manager**: `programs.tether.waypipe.enable` (default on) and
+  `waypipe.package`. waypipe's `bin` goes in front of
+  `service.path` when the daemon unit's PATH is assembled, not by
+  changing the `service.path` default, so a custom `service.path` still
+  gets it. It isn't added to `home.packages` or the tray's PATH. `dbus`
+  isn't added here: only the remote runs `dbus-daemon`.
+- **NixOS remote**: `tether.remote.waypipe.enable` installs waypipe and
+  `dbus`. Keeping the machine awake is
+  `tether.remote.waypipe.keepAwake.enable` plus `keepAwake.users` (an
+  assertion requires at least one user), not a bare bool, because the
+  polkit rule has to name who may block sleep and idle. It works without
+  `waypipe.enable` too.
+- Checked in the Plasma VM with the rendered rule dropped into
+  `/etc/polkit-1/rules.d`: from `laptop`'s SSH session,
+  `systemd-inhibit --what=sleep:idle` was refused before the rule and held
+  the lock with it. Whether that holds with the lid closed under PowerDevil
+  still needs real hardware.
+- `nix flake check` gains `checks.<system>.modules`
+  (`nix/module-checks.nix`): it evaluates the NixOS module for real and
+  the Home Manager module against stand-ins for the few Home Manager
+  options it sets (the flake has no Home Manager input). It checks the
+  daemon's PATH, `home.packages`, the packages, the polkit rule and the
+  assertion.
 
 ## T0 results (partial, 2026-12-11)
 

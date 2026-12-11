@@ -188,6 +188,8 @@ All module options:
 | `programs.tether.tray.enable` | `false` | Start the [tray icon](#tray-icon) with the graphical session. |
 | `programs.tether.tray.extraArgs` | `[]` | Extra `tether tray` arguments, e.g. `--terminal`. |
 | `programs.tether.service.path` | see below | `PATH` for the daemon, used to find `ssh`, `sshfs`, `gpgconf` and `fusermount3`. |
+| `programs.tether.waypipe.enable` | `true` | Put waypipe on the daemon's `PATH` (before `service.path`), for remote apps. Not added to `home.packages`. |
+| `programs.tether.waypipe.package` | `pkgs.waypipe` | The waypipe package to use. |
 
 `service.path` defaults to
 `~/.nix-profile/bin:/run/wrappers/bin:/usr/local/bin:/usr/bin:/bin` (the first
@@ -643,6 +645,11 @@ mounting your local directories there:
   # tether.remote.gpg.enable = true;       # default
   # tether.remote.gpg.sshAuthSock = true;  # default
   # tether.remote.mounts.enable = true;    # default: sshfs + FUSE for local-to-remote mounts
+  # tether.remote.waypipe.enable = true;   # remote apps: waypipe and dbus
+  # tether.remote.waypipe.keepAwake = {    # let your remote apps keep this machine from sleeping
+  #   enable = true;
+  #   users = [ "alice" ];
+  # };
 }
 ```
 

@@ -42,6 +42,7 @@
             openssh
             gnupg
             sshfs
+            waypipe
             gopls
             gotools
             golangci-lint
@@ -58,6 +59,7 @@
 
       checks = forAllSystems (pkgs: {
         tether = self.packages.${pkgs.stdenv.hostPlatform.system}.tether;
+        modules = import ./nix/module-checks.nix { inherit self nixpkgs pkgs; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);

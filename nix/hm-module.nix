@@ -9,6 +9,9 @@ self:
 let
   cfg = config.programs.tether;
   tomlFormat = pkgs.formats.toml { };
+  daemonPath = lib.concatStringsSep ":" (
+    lib.optional cfg.waypipe.enable "${cfg.waypipe.package}/bin" ++ cfg.service.path
+  );
 in
 {
   options.programs.tether = {
@@ -75,9 +78,25 @@ in
         description = ''
           PATH for the daemon, used to find ssh, sshfs, gpgconf and fusermount3.
           System directories are included so that, on non-NixOS hosts, the
-          system OpenSSH and the setuid fusermount3 are found.
+          system OpenSSH and the setuid fusermount3 are found. With
+          {option}`programs.tether.waypipe.enable`, waypipe goes before these.
         '';
       };
+    };
+
+    waypipe = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Give the daemon waypipe, for remote apps (`[[profiles.NAME.apps]]`
+          and `tether app run`). It goes on the daemon's PATH only, not in
+          {option}`home.packages`. The machines the apps run on need it too
+          ({option}`tether.remote.waypipe.enable` in the NixOS module).
+        '';
+      };
+
+      package = lib.mkPackageOption pkgs "waypipe" { };
     };
   };
 
@@ -104,7 +123,7 @@ in
         ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
         Restart = "on-failure";
         RestartSec = 2;
-        Environment = [ "PATH=${lib.concatStringsSep ":" cfg.service.path}" ];
+        Environment = [ "PATH=${daemonPath}" ];
       };
       Install.WantedBy = [ "default.target" ];
     };
