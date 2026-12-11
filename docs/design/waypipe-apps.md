@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: designed, not implemented.** Work through the tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. Start with the T0 spike.
+> **Status: in progress.** T1–T3 are done; see "Findings from implementation" for where they differ from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The T0 spike is still to be done.
 
 ## Context
 
@@ -1248,6 +1248,52 @@ apps that need it.
     of DataGrip, it still launches without any config change.
   - With DataGrip open on the laptop and `move = "never"`, launching it from
     home reports the hand-off message instead of failing silently.
+
+## Findings from implementation (T3, waypipe 0.11, 2026-12-11)
+
+Checked against the real waypipe 0.11.0 while building `internal/waypipe`.
+These replace the design above where they disagree.
+
+- **waypipe doesn't pass on the app's exit status.** `waypipe server`
+  exits 0 even when its app exits 7. The launch script therefore runs the
+  app under a small wrapper inside waypipe (and inside `dbus-run-session`)
+  that records the app's PID, its bus address and its exit status in files
+  beside the registry entry. The script exits with the app's status.
+- **The server connects to the client only when the app opens a Wayland
+  connection**, and runs the app even when nothing listens on the socket.
+  The quick hand-off check can't rely on "the server never connected"
+  seen from the script; T5 has to decide it from the local client's side
+  (or by time and exit status alone).
+- **The script reports to tether on stdout**, in `key=value` lines:
+  `key=` (the registry key it settled on), `pid=` (the app's remote PID,
+  printed after the registry entry is written), `app_exit=`, `moved=1`.
+  The app's own output goes to a file in `$XDG_RUNTIME_DIR/tether-apps/`
+  and is copied to the channel with `tail -f`. That way the app doesn't
+  die of SIGPIPE writing to a dropped connection while it saves its
+  state.
+- **Exit codes are broader than planned**: 3 means *any* required tool is
+  missing on the remote (waypipe, flatpak, dbus-run-session, a writable
+  `XDG_RUNTIME_DIR`), and 4 means the app isn't installed (command,
+  desktop entry or Flatpak). The last stderr line says which. 5 is
+  unchanged.
+- **The script is passed as the command's argument (`sh -c`), not on
+  stdin**, because stdin has to stay the channel whose EOF stops the app.
+- **waypipe options:**
+  - `--title-prefix` applies on the client side, which fits one client
+    per host: put the host prefix on the client.
+  - `--video` takes a codec plus modifiers (`--video=h264,hw`). A bare
+    `--video=hw` doesn't choose a codec. Fix the "Performance defaults"
+    docs in T14.
+  - `--xwls` runs `xwayland-satellite` for the app and sets `DISPLAY`, so
+    T15 is mostly passing that flag and a doctor check.
+- **Login profile:** the script sources `/etc/profile` and `~/.profile`,
+  skipping a file that `sh -n` rejects (a bash-only `~/.profile` would
+  otherwise end the script), then puts the session's own `PATH` first.
+- **Still for T0:** whether Qt and KDE apps survive losing their display
+  long enough to save. Qt exits as soon as the compositor connection
+  breaks unless `QT_WAYLAND_RECONNECT=1` is set, so the clean quit on a
+  *dropped* connection (as opposed to `tether app stop`) may not help Qt
+  apps at all.
 
 ## Open questions and risks (check first in Phase 1)
 
