@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,30 @@ authorized_keys = [
 direction = "remote-to-local"
 remote = "~/src"
 local = "~/mnt/src"
+
+[[profiles.work.apps]]
+name = "kate"
+command = ["kate", "--new"]
+label = "Kate"
+app_id = "org.kde.kate"
+dbus = "session"
+env = { KATE_FOO = "1" }
+waypipe_args = ["--video=hw"]
+restart = "on-failure"
+quit = ["qdbus", "org.kde.kate", "/MainApplication", "quit"]
+quit_timeout = "30s"
+
+[[profiles.work.apps]]
+name = "meld"
+flatpak = "org.gnome.Meld"
+portal = "none"
+desktop = false
+autostart = true
+
+[[profiles.work.apps]]
+name = "datagrip"
+desktop_entry = "jetbrains-datagrip-a1b2c3"
+args = ["~/proj"]
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -58,6 +83,42 @@ local = "~/mnt/src"
 	}
 	if ak := p.AuthorizedKeys; len(ak) != 2 || !strings.HasPrefix(ak[0].ID(), "key:SHA256:") || ak[1].ID() != "host:c from=10.0.0.7 restrict" {
 		t.Errorf("authorized keys = %+v", ak)
+	}
+	if len(p.Apps) != 3 {
+		t.Fatalf("apps = %+v", p.Apps)
+	}
+	kate, meld, dg := p.Apps[0], p.Apps[1], p.Apps[2]
+	if kate.ID("work") != "work/kate" || kate.DisplayLabel() != "Kate" || kate.DBusMode() != DBusSession ||
+		kate.RestartPolicy() != RestartOnFailure || kate.QuitTimeoutOrDefault() != 30*time.Second ||
+		kate.Env["KATE_FOO"] != "1" || len(kate.Quit) != 4 || !kate.ShowInLauncher() {
+		t.Errorf("kate = %+v", kate)
+	}
+	if meld.Flatpak != "org.gnome.Meld" || meld.PortalMode() != PortalNone || meld.ShowInLauncher() || !meld.Autostart {
+		t.Errorf("meld = %+v", meld)
+	}
+	if dg.DisplayLabel() != "datagrip" || dg.DBusMode() != DBusIsolated || dg.PortalMode() != PortalAuto ||
+		dg.RestartPolicy() != RestartNever || dg.QuitTimeoutOrDefault() != DefaultQuitTimeout || dg.Args[0] != "~/proj" {
+		t.Errorf("datagrip = %+v", dg)
+	}
+}
+
+func TestParseAppDefaults(t *testing.T) {
+	c, err := Parse(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := c.Defaults; d.Waypipe != "" || !slices.Equal(d.WaypipeArgs, DefaultWaypipeArgs) || !d.DesktopEntries {
+		t.Errorf("defaults = %+v", d)
+	}
+	c, err = Parse([]byte("[defaults]\nwaypipe = \"/opt/waypipe\"\nwaypipe_args = []\ndesktop_entries = false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := c.Defaults; d.Waypipe != "/opt/waypipe" || len(d.WaypipeArgs) != 0 || d.DesktopEntries {
+		t.Errorf("defaults = %+v", d)
+	}
+	if !slices.Equal(DefaultWaypipeArgs, []string{"--compress=lz4"}) {
+		t.Errorf("parsing changed DefaultWaypipeArgs to %q", DefaultWaypipeArgs)
 	}
 }
 
@@ -95,6 +156,24 @@ func TestParseErrors(t *testing.T) {
 		{"authorized key option injection", "[hosts.h]\n[profiles.p]\nhost = \"h\"\nauthorized_keys = [{ host = \"-oProxyCommand=evil\" }]\n", []string{"authorized_keys[0]: invalid ssh destination"}},
 		{"authorized key bad from", "[hosts.h]\n[profiles.p]\nhost = \"h\"\nauthorized_keys = [{ host = \"c\", from = \"a\\\"b\" }]\n", []string{"authorized_keys[0]: invalid from pattern"}},
 		{"authorized key path without host", "[hosts.h]\n[profiles.p]\nhost = \"h\"\nauthorized_keys = [{ file = \"~/c.pub\", path = \"x\" }]\n", []string{"authorized_keys[0]: path is only for host"}},
+		{"app empty command", app(`name = "a"` + "\ncommand = []"), []string{"profiles.p.apps[0]: command: must not be empty"}},
+		{"app no launch", app(`name = "a"`), []string{"apps[0]: needs exactly one of command, flatpak or desktop_entry"}},
+		{"app two launches", app(`name = "a"` + "\ncommand = [\"kate\"]\nflatpak = \"org.kde.kate\""), []string{"apps[0]: needs exactly one of"}},
+		{"app bad name", app(`name = "Kate"` + "\ncommand = [\"kate\"]"), []string{"apps[0]: name must match"}},
+		{"app duplicate name", app(`name = "a"` + "\ncommand = [\"x\"]\n[[profiles.p.apps]]\nname = \"a\"\ncommand = [\"y\"]"), []string{`apps[1]: duplicate name "a"`}},
+		{"app bad dbus", app(`name = "a"` + "\ncommand = [\"x\"]\ndbus = \"system\""), []string{`apps[0]: dbus: must be "isolated" or "session", not "system"`}},
+		{"app bad portal", app(`name = "a"` + "\ncommand = [\"x\"]\nportal = \"kde\""), []string{"apps[0]: portal: must be"}},
+		{"app bad restart", app(`name = "a"` + "\ncommand = [\"x\"]\nrestart = \"always\""), []string{"apps[0]: restart: must be"}},
+		{"app bad flatpak", app(`name = "a"` + "\nflatpak = \"--filesystem=host\""), []string{"apps[0]: flatpak: invalid app ID"}},
+		{"app desktop suffix", app(`name = "a"` + "\ndesktop_entry = \"kate.desktop\""), []string{`apps[0]: desktop_entry: leave out .desktop ("kate")`}},
+		{"app desktop path", app(`name = "a"` + "\ndesktop_entry = \"../kate\""), []string{"apps[0]: desktop_entry: invalid ID"}},
+		{"app bad env", app(`name = "a"` + "\ncommand = [\"x\"]\nenv = { \"A B\" = \"1\" }"), []string{`apps[0]: env: invalid variable name "A B"`}},
+		{"app label line break", app(`name = "a"` + "\ncommand = [\"x\"]\nlabel = \"a\\nExec=evil\""), []string{"apps[0]: label: no control characters"}},
+		{"app empty quit", app(`name = "a"` + "\ncommand = [\"x\"]\nquit = []"), []string{"apps[0]: quit: must not be empty"}},
+		{"app bad quit timeout", app(`name = "a"` + "\ncommand = [\"x\"]\nquit_timeout = \"soon\""), []string{"invalid duration"}},
+		{"app unknown key", app(`name = "a"` + "\ncommand = [\"x\"]\nbackend = \"xpra\""), []string{"unknown keys: profiles.p.apps.backend"}},
+		{"app on local host", "[hosts.h]\nlocal = true\n[profiles.p]\nhost = \"h\"\n[[profiles.p.apps]]\nname = \"a\"\ncommand = [\"x\"]\n", []string{`host "h" is local`}},
+		{"bad waypipe", "[defaults]\nwaypipe = \"-x\"", []string{"defaults.waypipe: invalid path"}},
 		{"relative mount", "[hosts.h]\n[profiles.p]\nhost = \"h\"\n[[profiles.p.mounts]]\ndirection = \"remote-to-local\"\nremote = \"x\"\nlocal = \"rel/path\"\n", []string{"must be absolute or start with ~/"}},
 	}
 	for _, tt := range tests {
@@ -110,6 +189,11 @@ func TestParseErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// app is a config with one app on profile p, whose fields are body.
+func app(body string) string {
+	return "[hosts.h]\n[profiles.p]\nhost = \"h\"\n[[profiles.p.apps]]\n" + body + "\n"
 }
 
 func TestLoad(t *testing.T) {
