@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ryanmwright/tether/internal/openssh"
+	"github.com/ryanmwright/tether/internal/remotesh"
 	"github.com/ryanmwright/tether/internal/sshtest"
 )
 
@@ -27,7 +28,7 @@ func startSSH(t *testing.T) (*sshtest.Server, *openssh.Master) {
 	if len(fusermountCandidates()) == 0 {
 		t.Skip("fusermount not found")
 	}
-	srv := sshtest.StartWithConfig(t, fmt.Sprintf(`ForceCommand env PATH=%s /bin/sh -c "$SSH_ORIGINAL_COMMAND"`, shellQuote(os.Getenv("PATH"))))
+	srv := sshtest.StartWithConfig(t, fmt.Sprintf(`ForceCommand env PATH=%s /bin/sh -c "$SSH_ORIGINAL_COMMAND"`, remotesh.Quote(os.Getenv("PATH"))))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	m, err := openssh.Start(ctx, openssh.Options{ConfigFile: srv.ConfigFile}, sshtest.HostAlias, filepath.Join(srv.Dir, "ctl"), slog.New(slog.DiscardHandler))

@@ -81,7 +81,7 @@ func TestUnescapeMountinfo(t *testing.T) {
 
 func TestShellQuote(t *testing.T) {
 	cmd := remoteCommand("echo $1", "it's ~/x")
-	if !strings.Contains(cmd, `'it'"'"'s ~/x'`) || !strings.HasPrefix(cmd, "sh -c 'echo $1' tether-mount") {
+	if !strings.Contains(cmd, `'it'"'"'s ~/x'`) || !strings.HasPrefix(cmd, "sh -c 'echo $1' 'tether-mount'") {
 		t.Errorf("command = %s", cmd)
 	}
 }

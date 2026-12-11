@@ -18,6 +18,7 @@ import (
 	"github.com/ryanmwright/tether/internal/kube"
 	"github.com/ryanmwright/tether/internal/linelog"
 	"github.com/ryanmwright/tether/internal/openssh"
+	"github.com/ryanmwright/tether/internal/remotesh"
 	"github.com/ryanmwright/tether/internal/sftpjail"
 )
 
@@ -230,15 +231,7 @@ const unmountScript = remoteScript + `unmount || unmount -z`
 
 // remoteCommand is a command line that runs script under sh with args.
 func remoteCommand(script string, args ...string) string {
-	cmd := "sh -c " + shellQuote(script) + " tether-mount"
-	for _, a := range args {
-		cmd += " " + shellQuote(a)
-	}
-	return cmd
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+	return remotesh.Command("tether-mount", script, args...)
 }
 
 // startLocalToRemote runs sshfs on the remote and serves it SFTP from this

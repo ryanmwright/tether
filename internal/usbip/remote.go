@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/ryanmwright/tether/internal/remotesh"
 )
 
 // findUsbip sets $usbip to the remote's usbip, looking in the sbin
@@ -43,15 +45,7 @@ elif [ -n "$usbip" ] && sudo -n -l "$usbip" >/dev/null 2>&1; then echo sudo=yes;
 
 // RemoteCommand is a command line that runs script under sh with args.
 func RemoteCommand(script string, args ...string) string {
-	cmd := "sh -c " + shellQuote(script) + " tether-usb"
-	for _, a := range args {
-		cmd += " " + shellQuote(a)
-	}
-	return cmd
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+	return remotesh.Command("tether-usb", script, args...)
 }
 
 // FindPort finds the vhci port where bus ID busid from 127.0.0.1:port is

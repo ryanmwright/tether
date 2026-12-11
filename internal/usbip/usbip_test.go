@@ -208,7 +208,7 @@ func TestFindSocketUID(t *testing.T) {
 
 func TestRemoteCommandQuoting(t *testing.T) {
 	cmd := RemoteCommand("echo \"$1\"", "it's")
-	if !strings.HasSuffix(cmd, ` tether-usb 'it'"'"'s'`) {
+	if !strings.HasSuffix(cmd, ` 'tether-usb' 'it'"'"'s'`) {
 		t.Errorf("command = %s", cmd)
 	}
 }
