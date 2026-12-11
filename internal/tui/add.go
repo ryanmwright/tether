@@ -42,6 +42,7 @@ var addEntries = []addEntry{
 		return m.listPVCs()
 	}},
 	{key: "u", title: "Share a USB device with HOST", help: "USB/IP: a security key, a board, a serial adapter", open: openUSBForm},
+	{key: "w", title: "Run an app on HOST, its windows here", help: "a Wayland app through waypipe, e.g. kate", open: openAppForm},
 	{key: "g", title: "Forward gpg-agent to HOST (toggle)", help: "sign and decrypt on HOST with your keys", open: func(m *Model, host string) tea.Cmd {
 		m.mode = modeNormal
 		return m.toggleGPG(host)

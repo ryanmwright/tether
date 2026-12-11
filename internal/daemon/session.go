@@ -16,6 +16,7 @@ import (
 
 	"github.com/ryanmwright/tether/internal/api"
 	"github.com/ryanmwright/tether/internal/config"
+	"github.com/ryanmwright/tether/internal/desktop"
 	"github.com/ryanmwright/tether/internal/forward"
 	"github.com/ryanmwright/tether/internal/gpg"
 	"github.com/ryanmwright/tether/internal/kube"
@@ -42,7 +43,18 @@ type want struct {
 	mounts   map[string]wantMount
 	usb      map[string]wantUSB
 	authKeys map[string]wantAuthKey
-	backoff  config.Backoff
+	apps     map[string]wantApp
+	// entries are all the apps in the config on this host, active or not:
+	// they get .desktop entries either way.
+	entries map[string]wantApp
+	backoff config.Backoff
+	// For apps: the local waypipe binary, the options every app gets, and
+	// the host's name for window titles.
+	waypipe     string
+	waypipeArgs []string
+	title       string
+	// desktopEntries: write .desktop entries for apps (their taskbar icons).
+	desktopEntries bool
 	// checkTargets checks that forwards' targets answer.
 	checkTargets bool
 }
@@ -93,7 +105,12 @@ type session struct {
 	mountDied chan struct{} // a running mount went away
 	fwdDied   chan struct{} // a forward's process (kubectl port-forward) exited
 	checkNow  chan struct{} // check forward targets now
+	appReq    chan appRequest
+	appDied   chan struct{} // an app's launch script ended, or the waypipe client
 	gpgID     string        // this machine's name in remote gpg socket paths
+	runDir    string        // the daemon's runtime directory: waypipe sockets, app logs
+	owner     string        // this machine's hostname, for remote app registries
+	desktop   desktop.Dirs  // where apps' .desktop entries and icons go
 
 	mu             sync.Mutex
 	want           want
@@ -104,6 +121,7 @@ type session struct {
 	mounts         map[string]*mountState
 	usbStates      map[string]*usbState
 	authKeyStates  map[string]*authKeyState
+	apps           map[string]*appState
 	checks         map[string]forward.Spec // forwards whose targets to check, as applied
 	master         *openssh.Master         // the live connection, if any
 	gpgClaim       bool                    // claim the gpg sockets at the next sync: the user asked for this host
@@ -125,12 +143,21 @@ func newSession(name, ctlPath string, ssh openssh.Options, usb usbBackend, log *
 		mountDied:     make(chan struct{}, 1),
 		fwdDied:       make(chan struct{}, 1),
 		checkNow:      make(chan struct{}, 1),
+		appReq:        make(chan appRequest),
+		appDied:       make(chan struct{}, 1),
 		state:         api.StateDown,
 		forwards:      map[string]*forwardState{},
 		mounts:        map[string]*mountState{},
 		usbStates:     map[string]*usbState{},
 		authKeyStates: map[string]*authKeyState{},
+		apps:          map[string]*appState{},
+		owner:         hostname(),
 	}
+}
+
+func hostname() string {
+	h, _ := os.Hostname()
+	return h
 }
 
 func poke(ch chan struct{}) {
@@ -169,6 +196,7 @@ func (s *session) setWant(w want) {
 			delete(s.authKeyStates, key)
 		}
 	}
+	s.pruneApps(w)
 	if w.dest != "" {
 		for key := range w.forwards {
 			if s.forwards[key] == nil {
@@ -237,6 +265,7 @@ func (s *session) setState(state api.State, err string, retryAt time.Time) {
 		clear(s.forwards)
 		clear(s.mounts)
 		clear(s.usbStates)
+		clear(s.apps)
 	}
 	s.mu.Unlock()
 	s.changed()
@@ -289,6 +318,7 @@ func (s *session) run(ctx context.Context) {
 		gpgRT    gpgRuntime
 		gpgTick  = time.NewTicker(gpgCheckInterval)
 		keyRT    authKeyRuntime
+		appRT    = newAppRuntime()
 		keyTick  = time.NewTicker(authKeyRenew)
 		unwatch  = func() {} // stops watchReachable
 	)
@@ -305,6 +335,11 @@ func (s *session) run(ctx context.Context) {
 			s.releaseAuthKeys(rctx, m, &keyRT)
 			cancel()
 		}
+		if m != nil {
+			s.closeApps(m, appRT) // while the forwards still carry their windows
+		} else {
+			s.failPendingApps(appRT, errors.New("tether is shutting down"))
+		}
 		s.stopForwards(applied)
 		if m != nil {
 			s.stopUSB(m, usbRT)
@@ -315,6 +350,7 @@ func (s *session) run(ctx context.Context) {
 	}()
 	disconnect := func() {
 		if m != nil {
+			s.closeApps(m, appRT) // first: apps may take a while to quit
 			s.releaseGPG(ctx, m, applied)
 			s.releaseAuthKeys(ctx, m, &keyRT)
 			s.stopUSB(m, usbRT) // detach and unmount cleanly while still connected
@@ -370,6 +406,7 @@ func (s *session) run(ctx context.Context) {
 			dest, delay = w.dest, 0
 			s.setState(api.StateUp, "", time.Time{})
 		}
+		s.flushPendingApps(ctx, m, appRT)
 		if m != nil {
 			claim := s.takeGPGClaim()
 			fwdFailed := s.syncForwards(ctx, m, w, applied)
@@ -377,7 +414,9 @@ func (s *session) run(ctx context.Context) {
 			mountFailed := s.syncMounts(ctx, m, w, running)
 			usbFailed := s.syncUSB(ctx, m, w, usbRT)
 			keyFailed := s.syncAuthKeys(ctx, m, w, &keyRT)
-			if (fwdFailed || mountFailed || usbFailed || keyFailed) && fwdRetry == nil {
+			appFailed := s.syncApps(ctx, m, w, appRT)
+			s.refreshEntries(ctx, m, w, appRT)
+			if (fwdFailed || mountFailed || usbFailed || keyFailed || appFailed) && fwdRetry == nil {
 				fwdRetry = time.NewTimer(forwardRetryInterval)
 			}
 		}
@@ -397,6 +436,10 @@ func (s *session) run(ctx context.Context) {
 			fwdRetry = nil
 		case <-gpgTick.C:
 		case <-keyTick.C:
+		case r := <-s.appReq:
+			s.handleAppRequest(ctx, m, appRT, r)
+		case <-s.appDied:
+			s.reapApps(m, appRT)
 		case <-s.mountDied:
 			if s.reapMounts(running) && fwdRetry == nil {
 				fwdRetry = time.NewTimer(forwardRetryInterval)
@@ -412,6 +455,7 @@ func (s *session) run(ctx context.Context) {
 			err := m.Err()
 			s.log.Warn("connection lost", "err", err)
 			s.stopMounts(running) // they die with the connection; clean up after them
+			s.loseApps(appRT)
 			s.stopUSB(nil, usbRT)
 			s.stopForwards(applied)
 			// Lent keys can't be taken back now; their lease runs out, and
@@ -643,6 +687,7 @@ func (s *session) status(host config.Host) api.HostStatus {
 	hs.Mounts = s.mountStatuses()
 	hs.USB = s.usbStatuses()
 	hs.AuthorizedKeys = s.authKeyStatuses()
+	hs.Apps = s.appStatuses()
 	if hs.State == api.StateUp {
 		for _, f := range hs.Forwards {
 			if f.State == api.StateError {

@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: designed, not implemented.** Work through the tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. Start with the T0 spike.
+> **Status: done, apart from the optional tasks.** T1–T16 and T18 are done, and T0 is partly done (see "T0 results"). T17, T19 and T20 are optional and not started. The "Findings from implementation" sections list where the code differs from this design. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -72,9 +72,10 @@ The script is fed on stdin, like the mount script. It:
 3. Runs `waypipe [args] --socket "$R" server -- [dbus-run-session --] app...`
    in the background and records its PID. It also writes the app's entry in
    the instance registry (see "Roaming") and removes it on exit. While any app
-   runs, the script holds a sleep and idle inhibitor on the laptop
+   runs, the script tries to hold a sleep and idle inhibitor on the laptop
    (`systemd-inhibit --what=sleep:idle`), so the laptop doesn't suspend under
-   a remote session.
+   a remote session. This only works from an SSH session if the laptop
+   allows it through polkit, which is opt-in (see "T0 results").
 4. **Ties the remote process to the ssh channel.** It blocks reading stdin; on
    EOF (tether stopped the app, or the connection died) it shuts the app down
    in two stages, so the app can save its state while it still has a display:
@@ -309,7 +310,7 @@ set.
 `defaults.waypipe_args` (default `["--compress=lz4"]`). Documented options:
 
 - `--compress=zstd=5` for a slow WAN.
-- `--video=hw` (VAAPI) for video-heavy apps.
+- `--video=h264,hw` (VAAPI) for video-heavy apps. A bare `--video=hw` doesn't pick a codec (T3).
 - `--no-gpu` if the remote GPU causes trouble.
 
 Per-app `waypipe_args` are added after the defaults.
@@ -713,15 +714,18 @@ session loop.
 
 New package `internal/desktop`:
 
-- For each catalog app in an **active** profile, write
+- For each catalog app in **any** profile, up or down (decided in T9;
+  the profile comes up when the entry is clicked, and pins on the taskbar
+  keep working), write
   `$XDG_DATA_HOME/applications/tether-<profile>-<name>.desktop` with:
-  - `Name=<label> (<host display name>)`
-  - `Exec=tether app run <profile>/<name>`
+  - `Name=<label> (<host display name>)`, or `<label> (here)` on the
+    `local` host
+  - `Exec=tether app run --notify <profile>/<name>`
   - `Icon=<icon>` and `StartupWMClass=<app_id>` (see "Taskbar icons")
   - `Categories=Network;RemoteAccess;`
-  - `NoDisplay=true` unless `desktop = true`
-- Remove the entry when the profile goes down. On daemon start, sweep
-  `tether-*.desktop` files that no longer match anything.
+  - `NoDisplay=true` when `desktop = false` (the default is shown)
+- Remove the entry when the app leaves the config. Every config load
+  sweeps `tether-*.desktop` files that no longer match anything.
 - Run `update-desktop-database` / `kbuildsycoca6` if available. KDE picks up
   changes on its own, so this is optional.
 - These files are the only thing written to the home PC outside tether's
@@ -788,6 +792,10 @@ Turn on a `useApps` flag when any profile defines apps.
   also add `pkgs.dbus` for consistency.
 - `nix/nixos-remote.nix`: new option `tether.remote.waypipe.enable`. It
   installs `pkgs.waypipe` and `pkgs.dbus` in `environment.systemPackages`.
+  Optional `tether.remote.waypipe.keepAwake` (default `false`) adds a
+  polkit rule that lets the user hold sleep and idle inhibitors from an SSH
+  session, so the laptop stays awake while remote apps run (see "T0
+  results").
 - `flake.nix` devShell: add `waypipe` for manual testing.
 
 ## Docs
@@ -1009,25 +1017,26 @@ can reuse it.
   - Manually: Kate, a Flatpak and DataGrip show their own icons in the
     Plasma taskbar, not the Wayland icon.
 
-**T9. Launcher entries**
+**T9. Launcher entries** (done; see "Findings from implementation (T9)")
 - Builds on T16. Apps with `desktop = true` get a visible entry (no
-  `NoDisplay`), and entries are written and removed as profiles go up and
-  down. Respect `defaults.desktop_entries`.
+  `NoDisplay`). Entries exist for every app in the config, its profile up
+  or not (changed in T9: they were to follow profiles up and down).
+  Respect `defaults.desktop_entries`.
 - **Deps**: T16. **Done**: the entry shows up in the KDE launcher with the
   right icon and launches the app.
 
-**T10. Tray**
+**T10. Tray** (done; see "Findings from implementation (T10)")
 - In `menu.go`, add an Apps submenu per host with stable IDs (`:app:`) and
   launch clicks that pass the display.
 - In `notify.go`, notify on `failed` and `lost`.
 - **Deps**: T6. **Done**: `TestBuild` and `TestChanges` extended and passing.
 
-**T11. TUI**
+**T11. TUI** (done; see "Findings from implementation (T11)")
 - Add `rowApp` rows, Enter to launch and `x` to stop, the "comes from profile"
   message, and an ad-hoc app form in `add.go`/`form.go`.
 - **Deps**: T6. **Done**: `tui_test.go` cases using `fakeClient`.
 
-**T12. `autostart` and `restart="on-failure"`**
+**T12. `autostart` and `restart="on-failure"`** (done; see "Findings from implementation (T12)")
 - Handle both in `syncApps`, with a backoff that gives up after 3 failures
   per minute.
 - **Deps**: T5 (and T6 to try it out). **Done**: an integration test where
@@ -1047,7 +1056,7 @@ can reuse it.
   **Done**: unit tests for listing and choosing the kind, and manual imports
   of Kate, a Flatpak and DataGrip.
 
-**T15. X11 apps (`x11 = true`)**
+**T15. X11 apps (`x11 = true`)** (done; see "Findings from implementation (T15)")
 - Change the remote script to start `xwayland-satellite :N` inside the
   waypipe session, wait for its socket, export `DISPLAY=:N` for the app, and
   kill the satellite when the app exits.
@@ -1173,7 +1182,7 @@ can reuse it.
   from the laptop's local session, re-attach after a disconnect), with
   native Wayland windows.
 
-**T14. Docs**
+**T14. Docs** (done; see "Findings from implementation (T14)")
 - README: the "Remote apps (waypipe)" section, config table rows, CLI
   section, the Teams/Slack/screen sharing note and troubleshooting.
 - PLAN.md: the Phase 9 entry and a feature-mechanics subsection.
@@ -1249,6 +1258,750 @@ apps that need it.
   - With DataGrip open on the laptop and `move = "never"`, launching it from
     home reports the hand-off message instead of failing silently.
 
+## Findings from implementation (T3, waypipe 0.11, 2026-12-11)
+
+Checked against the real waypipe 0.11.0 while building `internal/waypipe`.
+These replace the design above where they disagree.
+
+- **waypipe doesn't pass on the app's exit status.** `waypipe server`
+  exits 0 even when its app exits 7. The launch script therefore runs the
+  app under a small wrapper inside waypipe (and inside `dbus-run-session`)
+  that records the app's PID, its bus address and its exit status in files
+  beside the registry entry. The script exits with the app's status.
+- **The server connects to the client only when the app opens a Wayland
+  connection**, and runs the app even when nothing listens on the socket.
+  The quick hand-off check can't rely on "the server never connected"
+  seen from the script; T5 has to decide it from the local client's side
+  (or by time and exit status alone).
+- **The script reports to tether on stdout**, in `key=value` lines:
+  `key=` (the registry key it settled on), `pid=` (the app's remote PID,
+  printed after the registry entry is written), `app_exit=`, `moved=1`.
+  The app's own output goes to a file in `$XDG_RUNTIME_DIR/tether-apps/`
+  and is copied to the channel with `tail -f`. That way the app doesn't
+  die of SIGPIPE writing to a dropped connection while it saves its
+  state.
+- **Exit codes are broader than planned**: 3 means *any* required tool is
+  missing on the remote (waypipe, flatpak, dbus-run-session, a writable
+  `XDG_RUNTIME_DIR`), and 4 means the app isn't installed (command,
+  desktop entry or Flatpak). The last stderr line says which. 5 is
+  unchanged.
+- **The script is passed as the command's argument (`sh -c`), not on
+  stdin**, because stdin has to stay the channel whose EOF stops the app.
+- **waypipe options:**
+  - `--title-prefix` applies on the client side, which fits one client
+    per host: put the host prefix on the client.
+  - `--video` takes a codec plus modifiers (`--video=h264,hw`). A bare
+    `--video=hw` doesn't choose a codec. Fix the "Performance defaults"
+    docs in T14.
+  - `--xwls` runs `xwayland-satellite` for the app and sets `DISPLAY`, so
+    T15 is mostly passing that flag and a doctor check.
+- **Login profile:** the script sources `/etc/profile` and `~/.profile`,
+  skipping a file that `sh -n` rejects (a bash-only `~/.profile` would
+  otherwise end the script), then puts the session's own `PATH` first.
+
+## Findings from implementation (T5, 2026-12-11)
+
+The daemon runtime (`internal/daemon/apps.go`) and the launch script
+changes that T0 decided on. Checked in the Plasma VM with real Kate 26.04
+and waypipe 0.11, and with the fakes in tests.
+
+**Scopes (the T0 decision, as built)**
+
+- Each app runs in a `systemd-run --user --scope` unit,
+  `tether-app-<key>-<pid>`. Its private bus runs in a second scope,
+  `…-bus`. Services that the private bus starts (the portals,
+  at-spi) live in the bus scope, so they don't count as the app still
+  running.
+- systemd is found through `$XDG_RUNTIME_DIR/systemd` only;
+  `DBUS_SESSION_BUS_ADDRESS` doesn't help `systemctl --user`. Where it
+  isn't reachable, the script falls back to process-group tracking (as
+  in the tests over sshtest).
+- **waypipe ends an app's display when its direct child exits.** A
+  daemonizing app races with that: Kate's parent exits at once, waypipe
+  then shuts down, and the detached Kate died before connecting (T0
+  saw it win the race once). So the wrapper inside waypipe stays alive
+  while anything but waypipe is left in the app's scope. With that,
+  plain `kate` (no `-b`) works end to end. `app import` adding `-b` is
+  only needed where there's no user systemd.
+- **`systemd-run` ≥ 254 expands `$VARS` in the command and turns `$$`
+  into `$`**, which mangled the shell code it runs. The script passes
+  `--expand-environment=no` when the version has it.
+- Under `isolated`, the script starts `dbus-daemon --session --fork`
+  (inside waypipe, so the portal gets waypipe's display) instead of
+  `dbus-run-session`, in both modes, and stops it when the app ends.
+
+**Stopping**
+
+- The script's stdin takes a `stop` line (`waypipe.StopLine`): the app
+  is asked to quit and gets as long as it needs. EOF gives it
+  `quit_timeout`. EOF after `stop` starts the timeout then. Checked
+  with Kate: its "save or discard?" prompt shows at home and waits past
+  the 10s timeout; Save writes the file and everything on the remote
+  ends (app, waypipe, bus, portals, scopes, registry).
+- The daemon sends `stop` for an explicit stop, and for an app that is
+  no longer offered while its host stays connected (another profile
+  keeps the host up, or the app was removed from the config). It closes
+  stdin when the connection is about to go (the host goes down, or the
+  daemon stops). It then waits up to the longest `quit_timeout` plus 5s
+  before it takes the display away. A dropped connection marks apps
+  `lost`, and the script cleans up on the remote by itself.
+- New state **`stopping`** (asked to quit, maybe prompting).
+
+**Daemon behavior**
+
+- One waypipe client and forward per host, started with the first app
+  and stopped with the last. The client gets
+  `--title-prefix "[<display name>] "`. `defaults.waypipe_args` go to
+  the server only. The client stays on the display of the first launch.
+  A launch that names another display is refused while apps run there.
+- **Hand-off detection is by time and status**: exit 0 within 3s of
+  the app starting (the script's `pid=` line), and not asked to stop.
+  `runApp` waits out those 3s, so the caller gets the hand-off error
+  instead of a silent success. An app the user closes within 3s is
+  reported as a hand-off too.
+- `restart = "on-failure"` relaunches after a crash (a nonzero status
+  other than 3 and 4) or a lost connection. It gives up after 3 failures
+  in a minute. A missing tool (3), a missing app (4), a hand-off and
+  `elsewhere` (5) are never relaunched.
+- `autostart` launches once per connection while the profile is
+  active. A launch that fails before the script runs (no Wayland
+  display yet) is retried on the forward retry interval.
+- When a connection drops, an app's ssh channel can end (status 255)
+  just before the master is seen to die. The daemon waits up to 2s for
+  the master and records `lost`, not `failed`, so on-failure doesn't
+  relaunch into the dead connection.
+- Ad-hoc launches are `<host>:<command name>`, with `-2`, `-3` … when one
+  is already running. A launch on a host that's down brings it up; a
+  catalog launch brings its profile up.
+- Logs: `$XDG_RUNTIME_DIR/tether/apps/<host>-<profile>-<name>-<n>.log`
+  (ad hoc: `<host>-<name>-<n>.log`), with the last 5 runs kept.
+- `Daemon.runApp`/`stopApp` were reached without RPC in T5; T6 put
+  them behind `app.run`/`app.stop`, and the tests now go through RPC.
+
+## Findings from implementation (T6, 2026-12-11)
+
+The RPC methods and the CLI. Checked in the Plasma VM: `tether app run
+office/kate` brought the profile up and opened "[Office] Welcome — Kate"
+at home (about 3.5s, most of it the hand-off window). An ad-hoc
+`tether app run laptop -- kate --new` ran next to it, and `tether app stop`
+on both left nothing on the laptop.
+
+- **API**: `AppRunParams` has no `Wait` (`app.run` always waits until the
+  app runs remotely, or for the hand-off window, as `runApp` does). It
+  gains `DBus` and `WaypipeArgs` for ad-hoc launches. One `AppResult{ID,
+  Host, Generation}` answers both `app.run` and `app.stop`. Unknown
+  profiles, apps, hosts and IDs return `CodeNotFound`. A request that
+  names both or neither of a profile app and a host command returns
+  `CodeInvalidParams`. `ProtocolVersion` is 9.
+- **`app.stop` returns once the app has been asked to quit**, not when
+  it's gone: it may wait on a save prompt. The CLI says "asked to quit".
+  `app ls` shows `stopping` until the app is gone.
+- **CLI**: `tether app run PROFILE/APP` or `tether app run HOST [--]
+  COMMAND...`. Flags go before HOST, and everything after HOST is the
+  command (non-interspersed flags), so a command's own flags don't need
+  `--`. `--dbus`, `--env` and `--waypipe-arg` are only for ad-hoc
+  commands. A profile's app takes its settings from the config, so `app run`
+  refuses those flags for it. The CLI sends its `WAYLAND_DISPLAY` and
+  `XDG_RUNTIME_DIR`.
+- `tether app logs ID [-f]` reads the latest run's log file directly
+  (the CLI runs on the daemon's machine), and `-f` follows it. It doesn't
+  move on to a newer run's file.
+- `tether app ls` and the APPS table in `tether status` show ID, host,
+  source (profile or `ad-hoc`), state and `AppStatus.Detail()`.
+
+## Findings from implementation (T8, 2026-12-11)
+
+- **Home Manager**: `programs.tether.waypipe.enable` (default on) and
+  `waypipe.package`. waypipe's `bin` goes in front of
+  `service.path` when the daemon unit's PATH is assembled, not by
+  changing the `service.path` default, so a custom `service.path` still
+  gets it. It isn't added to `home.packages` or the tray's PATH. `dbus`
+  isn't added here: only the remote runs `dbus-daemon`.
+- **NixOS remote**: `tether.remote.waypipe.enable` installs waypipe and
+  `dbus`. Keeping the machine awake is
+  `tether.remote.waypipe.keepAwake.enable` plus `keepAwake.users` (an
+  assertion requires at least one user), not a bare bool, because the
+  polkit rule has to name who may block sleep and idle. It works without
+  `waypipe.enable` too.
+- Checked in the Plasma VM with the rendered rule dropped into
+  `/etc/polkit-1/rules.d`: from `laptop`'s SSH session,
+  `systemd-inhibit --what=sleep:idle` was refused before the rule and held
+  the lock with it. Whether that holds with the lid closed under PowerDevil
+  still needs real hardware.
+- `nix flake check` gains `checks.<system>.modules`
+  (`nix/module-checks.nix`): it evaluates the NixOS module for real and
+  the Home Manager module against stand-ins for the few Home Manager
+  options it sets (the flake has no Home Manager input). It checks the
+  daemon's PATH, `home.packages`, the packages, the polkit rule and the
+  assertion.
+
+## Findings from implementation (T18, 2026-12-11)
+
+Graceful move, in both directions. Checked in the Plasma VM with real Kate:
+the laptop user ran its own tether with Kate in a profile on its `local`
+host, showing on a headless KWin (`kwin_wayland --virtual`). From home,
+`tether app run office/kate` asked first, and with `--yes` the laptop's
+Kate quit over D-Bus and opened at home in about 4s. The laptop showed
+`elsewhere — moved to plasma`. `tether app run --yes here/kate` on the
+laptop then took it back the same way, with no waypipe left over.
+DataGrip wasn't tried (it needs a JetBrains account).
+
+**The move check is part of the launch script**, not a separate script.
+That's one round trip and one place where the registry key is worked out
+(desktop entry `StartupWMClass`, Flatpak ID, `app_id`).
+
+- New exits: **6** (`waypipe.ExitFound`): the app is open elsewhere and
+  nothing was started; **7** (`ExitBusy`): it didn't quit there in time.
+  New output lines: `found=here|other|native`, `found_owner=`,
+  `found_pids=` and, from the machine that lost the app, `moved_to=`.
+- **Every process tether launches gets `TETHER_APP_KEY=<key>`** (also passed
+  into Flatpaks). The native scan skips processes that carry it while their
+  registry entry is live. A process carrying another key with a live entry
+  counts as that entry, so an ad-hoc `kate` and a profile's
+  `org.kde.kate` still find each other.
+- **Native scan**: `ps -ww -u $uid -o pid=,args=`. The first word's base
+  name (with the leading `.` and `-wrapped` of Nix wrappers stripped)
+  matches the command's. For an interpreter (`sh`, `bash`, `python*`, …)
+  the second word is checked instead. For JetBrains, a command whose real
+  path is `<home>/bin/x` with `<home>/product-info.json` also matches any
+  process with `<home>/` in its arguments. Flatpaks use `flatpak ps`
+  (`application`, `child-pid`). Only processes with the same
+  `XDG_RUNTIME_DIR` count, like the registry, so another login's copy
+  doesn't.
+- Registry entries gain `backend=` (`waypipe` or `native`) and `unit=`
+  (the scope, so `--force` can kill all of it). The taking machine
+  writes `<entry>.<script_pid>.moved_to` with its hostname before sending
+  SIGUSR1.
+- Which case applies: a `waypipe` entry from another machine is `other`;
+  any `native` entry is `native` (it's on that machine's own screen, even
+  when the IDs match, as they did in the one-VM test); a `waypipe` entry
+  with this machine's own ID is a leftover, taken back without asking; for
+  a native launch, its own `native` entry or an unregistered copy is
+  `here` (already open, nothing starts).
+
+**Carrying out the move**
+
+- **Moves are patient.** SIGUSR1 now asks the app to quit and waits as
+  long as it takes, like `stop`, instead of using the quit timeout and then
+  closing the display. The taking machine waits up to *its own*
+  `quit_timeout`. If the app hasn't quit by then (e.g. Kate showing
+  "save?" on the other machine), the launch fails with exit 7 and the old
+  copy keeps waiting. `--force` (`AppRunParams.Force`) kills it instead:
+  the entry's scope, or the PIDs found.
+- An unregistered native copy is quit as the T3 strategy says: `quit`, or
+  `qdbus <key> /MainApplication quit` on the bus from the process's own
+  environment for `org.kde.*`, or SIGTERM to the PIDs found (the
+  sandboxed child for a Flatpak).
+- **Launches nobody asked for don't take the app.** Autostart and
+  on-failure relaunches run the check as `ask` without confirming. An app
+  found elsewhere is marked `elsewhere` ("open on <machine>") and isn't
+  retried. That prevents two machines taking it back and forth.
+- **Ad-hoc launches don't check** (`move = "never"`). Running a command by
+  hand runs it.
+
+**The `local` host**
+
+- Apps on it run through the same script, with `backend = native`: no
+  waypipe and no private bus. It runs on the caller's display (sent as a
+  full socket path) and the session bus. Where user systemd is reachable
+  the app runs in its own scope, `tether-native-<key>-<pid>`. That takes it
+  out of `tether.service`'s cgroup, so restarting tether doesn't kill it.
+- The script stays running and registers the app (so others find it and
+  can move it cleanly by SIGUSR1). The daemon tracks it like any other
+  app, so `app ls` shows it running. **Losing the channel (tether stops or
+  restarts) leaves the app running**; `stop` quits it. After a tether
+  restart, the app still running counts as a copy tether didn't start, so
+  running it again says it's already open. Status comes from the tracking
+  script, not from repeated process matching, as the design had it.
+- The built-in `local` host is now offered when a profile uses it, not
+  only when kubectl is installed. Profiles on a local host may have apps.
+
+**API, CLI and tray**
+
+- `AppRunParams` gains `Confirm` and `Force`. When moving needs the user's
+  say, `app.run` returns no error and `AppResult.Confirm` holds
+  `AppConfirm{Where, Owner, PIDs, Message}`. The app shows `elsewhere`
+  until it's moved. `ProtocolVersion` is 10.
+- `tether app run` asks `[y/N]` when stdin is a terminal. Otherwise it
+  prints the question and fails, pointing to `--yes`. `--force` is the
+  kill.
+- The tray notifies when an app turns `elsewhere` ("Kate: moved to
+  office-laptop"), through its existing notice path. The daemon itself
+  sends nothing.
+
+**Not done here**
+
+- Launcher entries for `local` apps: done in T9, as `<label> (here)`.
+- The TUI confirm box and the tray's question: T10/T11, which
+  don't exist yet. Both get `AppResult.Confirm`. (Launcher entries ask
+  through a notification since T9.)
+- DataGrip by hand, and a Flatpak move (Flatpak isn't in the VM).
+
+## Findings from implementation (T16, 2026-12-11)
+
+Checked in the Plasma VM (Plasma 6, waypipe 0.11), with apps installed for
+the `laptop` user only.
+
+**Many apps don't need the fix.** Qt 6 and GTK 4 apps send their own window
+icon (the `xdg-toplevel-icon-v1` protocol), and waypipe 0.11 passes it
+through. KCalc, GNOME Calculator and GNOME Clocks showed their icons in the
+taskbar with no local entry, including Clocks, which Plasma had never seen
+before. **GTK 3 apps don't send one:** gedit showed the generic Wayland
+"W" icon without an entry, and its own icon with one. Java (JetBrains) and
+Electron apps probably behave like GTK 3; not checked. Plasma does match
+hidden (`NoDisplay=true`) entries.
+
+**The app_id depends on the toolkit**, so one `StartupWMClass` isn't
+enough:
+
+- Qt 6 and GTK 4 use the desktop file ID (`org.kde.kate`), even when the
+  file's `StartupWMClass` says otherwise (Kate's says `kate`, its X11
+  class).
+- GTK 3 uses the program's name (`gedit`, not `org.gnome.gedit`).
+- Toolbox's IDEs (`jetbrains-datagrip-a1b2.desktop`) need their
+  `StartupWMClass` (`jetbrains-datagrip`).
+
+So the main app_id is the desktop file ID when it's reverse-DNS, otherwise
+`StartupWMClass`, otherwise the ID. The other candidates (ID,
+`StartupWMClass`, program name) each get a hidden **alias entry**,
+`<entry>--<alias>.desktop`, with the same name, icon and `Exec`. An
+`app_id` set in the config is used alone. For a `command` app, the remote
+looks for a `.desktop` file whose `Exec` runs the same program (preferring
+one that isn't `NoDisplay`). The launch script's registry key follows the
+main app_id, so `command = ["kate"]` is now `org.kde.kate` there. That
+also makes Kate's D-Bus quit work without `app_id`.
+
+**How it's built**
+
+- The launch script got a resolve mode (`waypipe.App.Resolve`): it stops
+  after working out the app and reports `app_id=`, `app_id_alts=`,
+  `app_id_from=` (`config`, `desktop`, `flatpak` or `binary`), and the
+  icon: `icon_name=`, `icon_path=`, `icon_stamp=` and `icon_b64=`. The
+  daemon runs it before each launch (one extra round trip), writes the
+  entry and icon, then launches with the key it got.
+- **The icon stamp is `<mtime>:<real path>`, not the mtime**: every file
+  in the Nix store has mtime 1, but an update changes its path. The file
+  is sent only when the stamp differs from the cached one (and is at most
+  1 MiB). The icon lookup goes through hicolor, then breeze, in the XDG
+  data dirs and Flatpak exports, then `/usr/share/pixmaps`. An SVG beats the
+  largest PNG, and both hicolor's `48x48/apps` and breeze's `apps/48`
+  layouts are covered.
+- The cache is `$XDG_DATA_HOME/tether/icons/<host>/<profile>_<name>.svg|png`
+  with a `.stamp` beside it. It's keyed by app, not app_id, because the
+  daemon needs the stamp before it knows the app_id. If a local theme has
+  an icon of the same name, the entry uses the name (KCalc got Breeze's
+  `accessories-calculator`); otherwise the cached file. `icon` in the
+  config overrides both.
+- Entries: `tether-<profile>-<name>.desktop`, and
+  `tether-adhoc-<host>-<name>.desktop` for ad-hoc launches, removed when
+  the app ends. `Exec` runs `tether` by name if it's on PATH (so upgrades
+  don't break it), else the daemon binary's path. All entries are
+  `NoDisplay` for now; T9 makes the launcher ones visible. Apps on the
+  `local` host get none, since they're installed locally (T9 changes
+  that: see its findings).
+- Every config load sweeps `tether-*.desktop` entries for apps no longer
+  in any profile and for ad-hoc apps not running. With
+  `defaults.desktop_entries = false` it sweeps them all and writes none.
+- `kbuildsycoca6 --noincremental` runs when an entry is new.
+- **Doctor** gets an `apps` section per app on the host, using the
+  resolve mode over the doctor's connection: fail when the app or a tool is
+  missing on the remote, warn when the app_id is a guess from the
+  program's name (with how to find the real one), ok with the app_id and
+  icon. This is part of T7.
+
+Not checked: a Flatpak and DataGrip (neither is in the VM).
+
+## Findings from implementation (T13, 2026-12-11)
+
+`tether app import HOST [ENTRY]`, through a new `app.import` RPC
+(`ProtocolVersion` 11). Checked in the Plasma VM against the `laptop`
+user: the list showed its 24 menu entries, and Kate, KCalc, gedit and the
+NixOS manual imported as `command` apps with the right app_ids. The gedit
+written with `--write` ran and used the icon cached at import. A Flatpak
+and DataGrip weren't tried (neither is in the VM). Unit tests cover both
+with fixture entries.
+
+- **Listing** goes through the directories the launch script uses, in the
+  same order: the data home, `XDG_DATA_DIRS`, then the Flatpak exports.
+  Only the first file for each ID counts, and `Hidden=true` deletes the
+  entry. Only top-level `*.desktop` files count, because `find_desktop`
+  doesn't look in subdirectories (`kde4/foo.desktop`). By default the list
+  shows what a menu would: `Type=Application`, not `NoDisplay`, not
+  `Terminal`. `--all` adds the rest, marked `(hidden)`. A small awk
+  script dumps the keys tether reads, and Go parses them with the same
+  `ParseDesktopEntry` used elsewhere, so all the rules are in Go.
+- **Choosing the kind**: `flatpak` when the entry has `X-Flatpak=` or its
+  `Exec` is `flatpak run … <id>`. `desktop_entry` for Toolbox IDEs (a
+  `jetbrains-*` ID, or `Exec` under `/JetBrains/Toolbox/`). Otherwise
+  `command`, taken from `Exec` without field codes. A `/nix/store/…`
+  program is written by its name, since the path changes with each
+  update. Kate and KWrite get `-b` if their entry lacks it (KWrite's
+  has none), so they don't fork into the background where only user systemd
+  can track them (the T0 decision).
+  With an ENTRY, the daemon runs the launch script's resolve mode
+  on the result, exactly as a launch would. If a `command` isn't found
+  there (exit 4), it switches to `desktop_entry`.
+- **The snippet doesn't set `app_id`.** Since T16, a configured `app_id`
+  is used alone, which would drop the alias entries GTK 3 apps need
+  (gedit's window is `gedit`, not `org.gnome.gedit`). So the snippet only
+  notes the detected app_id and aliases in a comment. A guess from the
+  program's name gets a comment on how to find the real one. Toolbox IDEs
+  get a comment about `WLToolkit`.
+- **Name and profile.** The name comes from the ID: the last part of a
+  reverse-DNS ID, the product of a Toolbox ID with its hash removed
+  (`jetbrains-datagrip-a1b2` → `datagrip`), otherwise the ID, reduced to
+  `[a-z0-9-]`. `--name` overrides it, and a name the profile already
+  has is refused. The profile is `--profile`, or the only profile on
+  HOST. If there's none, a new profile named after HOST is written with
+  the app.
+- **`--write` appends** to the config file and leaves everything else as
+  it was, comments included. It first checks that the whole file still
+  parses, and if not, leaves it unchanged. It writes through a symlink to
+  the target. When the config comes from home-manager (a Nix store path),
+  it says to add the app to `programs.tether.settings` instead, and prints
+  the snippet. Then it reloads the daemon.
+- **The icon is cached at import** under the app's profile and name, so
+  the first launch doesn't fetch it again. It's cached even without
+  `--write`. A copy for an app that's never added stays until the icons
+  are cleared; nothing sweeps the icon cache yet. Apps on a `local` host
+  get no icon, since they don't need entries.
+
+## Findings from implementation (T7, 2026-12-11)
+
+Checked in the Plasma VM with a scratch daemon (home: `kraal`, remote:
+`laptop`). Every check was `ok`, and `sleep` said the laptop sleeps as
+it's set to, because there's no polkit rule. That matches T0. Not
+checked by hand: the `inhibit_ok` case (it needs the polkit rule) and the
+WLToolkit check against a real IDE.
+
+- **The app checks only run when the host has apps**: a profile's, or
+  one launched by hand that's still listed. A host without apps shows
+  none of them.
+- **Local** (section `local`):
+  - `waypipe`: `defaults.waypipe` on the daemon's PATH, with its
+    `--version` line.
+  - `wayland display`: the display the apps would show on. `tether
+    doctor` and the TUI now send their own `WAYLAND_DISPLAY` and
+    `XDG_RUNTIME_DIR` in `DoctorParams`, as `app.run` does. This is
+    resolved the same way as for a launch.
+  - `waypipe client`: a client is started on a scratch socket and
+    stopped again.
+- **Remote** (section `remote`), from one key=value script
+  (`waypipe.DoctorCommand`). It shares `find_tool` with the launch script,
+  which is now defined in Go and prepended to both:
+  - `remote waypipe`: fails when it's missing. **Version skew only
+    warns** (open question answered): warn when major.minor differs, and
+    don't refuse to launch, since waypipe may still work and the warning
+    says why it might not.
+  - `runtime dir`: `XDG_RUNTIME_DIR` exists and is writable; the fix is
+    `loginctl enable-linger`.
+  - `dbus-daemon`: required when any app uses `dbus = "isolated"` (since
+    T5, the private bus is a `dbus-daemon` in the scope, not
+    `dbus-run-session`); otherwise skipped.
+  - `user systemd`: warns when it can't be reached, because without it
+    an app that detaches isn't tracked (T0, T5).
+  - `sleep`: always `ok`, saying whether the remote stays awake while
+    apps show. Keeping it awake is opt-in (T0), so neither answer is a
+    problem. The script holds an inhibitor for a moment
+    (`systemd-inhibit --no-ask-password … true`) to find out.
+- **Apps** (section `apps`, from T16): each app's resolve. For a
+  JetBrains IDE (a launcher at `<home>/bin/…` with
+  `<home>/product-info.json`), the resolve mode now reports
+  `jetbrains=<home>` and `wayland=yes|no`. It looks for
+  `awt.toolkit.name=WLToolkit` in `product-info.json` (in case newer
+  IDEs make it the default), `bin/*.vmoptions`, Toolbox's
+  `<home>.vmoptions` and the user's
+  `~/.config/JetBrains/<dataDirectoryName>/*.vmoptions`. With `no`, the
+  check `<app> on Wayland` warns. That warning will be skipped for
+  `x11 = true` once T15 exists. Apps on a `local` host are now checked
+  too, run natively, without the app_id guess warning (they're
+  installed locally).
+- **Not done**: the lid switch (`HandleLidSwitch`). T0 couldn't say
+  whether it matters without hardware. `xwayland-satellite` comes with
+  T15.
+
+## Findings from implementation (T9, 2026-12-11)
+
+Checked in the Plasma VM: with the `office` profile down, Kate, KCalc,
+Calculator, Clocks and Text Editor showed in the launcher as
+"… (Office)". Clicking "Text Editor (Office)" brought the profile up,
+opened gedit, and the taskbar showed gedit's own icon. With Kate open on
+the laptop, clicking "kate (Office)" showed the move question as a
+notification. "Move it here" moved Kate home, and dismissing it left Kate
+on the laptop.
+
+**Entries exist whether the profile is up or not** (the user's call). The
+design had them follow profiles up and down, but `tether app run` brings
+a profile up anyway, and an entry that comes and goes breaks a taskbar
+pin. `desktop = false` hides an app's entry (a remote app keeps it
+hidden, for its taskbar icon), and `defaults.desktop_entries = false`
+turns them all off, as before.
+
+- **Two steps.** Every config load writes each app's entry from what's
+  known here: name, `Exec`, `NoDisplay`, and the app_id, aliases and
+  icon from the entry as last written (`desktop.Dirs.Read`), or the icon
+  cache, or `app_id`/`icon` from the config. An app never seen before
+  starts with no `StartupWMClass` and maybe no icon (Kate and Clocks in
+  the VM, until the first connection). Then **each connection** resolves
+  every app on the host once, in the background, and fills them in.
+  That's one round trip per app (about 0.2s each in the VM), and it also
+  picks up a changed icon after an update. A launch still resolves its
+  own app first, as in T16.
+- The entries the host can tell about are only refreshed when it's
+  connected for some reason; nothing connects just for that.
+- **Two machines with the same app** get separate entries ("Kate (dev1)",
+  "Kate (dev2)"), and window titles say which is which. But both claim
+  `StartupWMClass=org.kde.kate`, so the taskbar groups their windows
+  together and names the group after one of them. Telling them apart
+  there would mean changing the app_id on the way through, which waypipe
+  can't do. Two profiles on one host with the same app need a `label`
+  to tell their entries apart.
+
+**Local apps** get an entry too, shown by default (the user's call), named
+`<label> (here)`. Its icon is the local theme's (or the file the
+resolve found). It has no `StartupWMClass`, so the app's own entry keeps
+the taskbar match. Clicking it goes through tether, which can take the app
+back from another machine. With `desktop = false` it gets no entry.
+
+**Asking from a launcher.** A launcher has no terminal, so `tether app run`
+would just fail when the app is open elsewhere. Entries now run
+`tether app run --notify …`. With `--notify` the move question is a
+notification with a "Move it here" button (waits up to 2 minutes; clicking
+the notification itself or dismissing it is no), and a failure is a
+notification too ("Couldn't run office/kate"). Saying no reports nothing.
+This is `tray.Notifier.Ask`. Without a notification service it falls back
+to the old behaviour.
+
+**Not checked**: a Flatpak and DataGrip (neither is in the VM), a desktop
+other than Plasma.
+
+## Findings from implementation (T14, 2026-12-11)
+
+- README: a "Remote apps (waypipe)" section (kinds of apps, one copy per
+  app and the `local` host, connection drops, launcher entries and icons,
+  D-Bus and file dialogs, setting up both sides, Teams/Slack, performance,
+  troubleshooting), the `[[profiles.NAME.apps]]` and `defaults` rows in the
+  config reference, and the apps parts of the TUI, tray, CLI and paths
+  sections. Every config key and `tether app` flag in the code is in it.
+  The example `doctor` output is from the Plasma VM.
+- The README says `--video=h264,hw`, not `--video=hw` (T3), and so does
+  "Performance defaults" above now.
+- PLAN.md: Phase 9 marked done, with T17, T19 and T20 listed as not
+  built; feature mechanics "6. Remote apps"; the decisions table, the
+  architecture sketch and the project layout.
+
+## Findings from implementation (T15, 2026-12-11)
+
+Checked in the Plasma VM: KCalc with `QT_QPA_PLATFORM=xcb` and
+`x11 = true` opened at home as "[Office] KCalc", drawing through X11
+(`DISPLAY=:1`, Xwayland running on the laptop). Closing it from its
+window and `tether app stop` both left nothing on the laptop.
+
+- **It's waypipe's `--xwls`** (see T3): waypipe binds an X display, sets
+  `DISPLAY` for the app, and starts `xwayland-satellite` from `PATH` on the
+  first X connection. The script finds the satellite with `find_tool` (the
+  Nix profile too), puts its directory first on `PATH`, and adds `--xwls`.
+  A missing satellite is exit 3 with a message saying so. That check runs
+  after the resolve mode (resolving the app for its icon doesn't need the
+  satellite) and before the move check (a launch that can't work doesn't
+  take the app from elsewhere). A Flatpak also gets `--socket=x11`. Apps on
+  the `local` host ignore `x11`.
+- **The satellite and Xwayland run in the app's scope**, under waypipe,
+  and end with it. The wrapper's "anything left in the scope" wait and
+  `app_pids` skip them by `comm`: `xwayland-satell`, `.xwayland-satel`
+  (nixpkgs wraps it with `makeBinaryWrapper`) and `Xwayland`. Without
+  that, the launch would never end.
+- `tether app run --x11 HOST -- CMD` (`AppRunParams.X11`) does the same for
+  an ad-hoc command. The TUI form has no field for it.
+- Doctor: `xwayland-satellite` is checked on the remote when an app sets
+  `x11` (fail, with the NixOS option and package names as the fix), and
+  skipped otherwise. A JetBrains IDE with `x11 = true` gets no "on
+  Wayland" warning, and the warning's fix mentions `x11 = true`.
+- NixOS: `tether.remote.waypipe.x11` installs `xwayland-satellite`
+  (nixpkgs' build already puts Xwayland on its `PATH`). It works without
+  `waypipe.enable`, like `keepAwake`.
+- DataGrip without WLToolkit isn't checked (no JetBrains account in the
+  VM).
+
+**A T5 bug found here: an app closed from its own window never ended.**
+With `dbus = "isolated"` (the default), the private bus starts
+`xdg-desktop-portal-gtk`, which connects to the app's display, and waypipe
+0.11 doesn't exit while a connection is open. The script only stopped the
+bus after waypipe exited, so tether kept showing the app as `running` and
+the laptop kept its scopes. T5 only checked stops made through tether, which
+stop the bus first. Now the wrapper inside waypipe stops the bus (its
+`dbus-daemon` and the bus scope) as soon as the app is gone. The fake
+waypipe in the script tests now waits for the bus the same way, so the
+script tests catch a regression.
+
+Also: an app tether stops that has no clean quit (KCalc doesn't own
+`org.kde.kcalc` on D-Bus) ends with SIGTERM, and showed as "exited with
+status 143". A stop that ends with 143 now counts as a clean exit.
+
+## Findings from implementation (T10, 2026-12-11)
+
+- **Apps submenu** under each host that has apps (`host:<name>:apps`,
+  items `host:<name>:apps:<app ID>`). Each line has a state mark like the
+  rest of the menu (● running, ◌ starting or quitting, ○ not running,
+  ✕ failed or lost, ◑ elsewhere) and `AppStatus.Detail()`, not a check
+  mark. A profile's app that isn't running starts with a click. A running
+  one opens a submenu with **Quit** (`app.stop`), so a stray click doesn't
+  close an IDE. A quitting app and an ad-hoc app that ended can't be
+  clicked (an ad-hoc launch's env and flags aren't in the status). The
+  submenu shows what the status has: apps of active profiles, and ad-hoc
+  ones. Inactive profiles' apps are in the launcher (T9).
+- **Launching** is a local action: the tray sends its own
+  `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`. When the app is open elsewhere
+  it asks with `tray.AskMove` (the notification `app run --notify` uses,
+  now shared), or a kdialog/zenity yes/no without a notification service.
+- **Notices**: a *running* app turning `failed` (with a "Run again" button
+  for a profile's app). A launch that fails isn't noticed here: whoever
+  launched it reports it already, so the tray's own clicks would say it
+  twice. Apps turning `lost` make **one** notice per host ("Dev Box:
+  connection lost, Kate, Meld closed"), sent at once, unlike the host's
+  own connection notice, which waits out a grace period, because the
+  windows vanish at once.
+- Not checked by hand in the Plasma VM; `TestBuildApps` and `TestChanges`
+  cover it.
+
+## Findings from implementation (T11, 2026-12-11)
+
+- **App rows** (`rowApp`) come after each host's lent keys: `app <label>`,
+  the app state in the state column (dot: ● running, ◌ starting or
+  quitting, ✕ failed or lost, ◐ elsewhere, ○ otherwise), the profile or
+  `ad-hoc`, and `Detail()`. The detail line shows the error, or the
+  command and the log path (`tether app logs` follows it). Like the tray,
+  the rows show apps of active profiles and ad-hoc ones.
+- **Enter** runs a profile's app that isn't running, on the TUI's own
+  `WAYLAND_DISPLAY`. On a running app it only says that `x` quits it, so
+  Enter never closes an app. An ad-hoc app that ended isn't run again from
+  its row (its env and flags aren't in the status); the Add menu does that.
+- **`x`** asks a running app to quit (`app.stop`). On a profile's app
+  that isn't running it says the app comes from the profile, as with
+  lent keys.
+- **The confirm box** (`modeConfirm`) shows `AppResult.Confirm`'s message:
+  `y` moves it here, `f` moves it and kills it there if it doesn't quit in
+  time (`--force`), `n`/esc leaves it.
+- **Add menu**: "Run an app on HOST, its windows here" (`w`), a form with
+  the command (split like a shell would, without expansion), the D-Bus
+  mode (private or the host's session) and optional `KEY=VALUE`
+  environment. Not offered on the `local` host, where ad-hoc apps aren't
+  allowed. No field for `--waypipe-arg`; the CLI has it.
+- Not checked by hand in the Plasma VM; `apps_test.go` covers it with
+  `fakeClient`.
+
+## Findings from implementation (T12, 2026-12-11)
+
+Both were built in T5 (`syncApps`; see "Findings from implementation (T5)").
+T12 added the integration test: `TestAppConnectionLost` runs an
+`on-failure` app, a `never` app and an `autostart` app, drops the
+connection with `sshtest`, and checks after `Restart` that the first and
+third run again and the `never` app stays `lost`.
+
+- **Apps from one binary count as one app in the move check**, which goes
+  by command name (T18). Two catalog apps with the same command, even with
+  different `app_id`s, take each other over: launching one moves the other
+  (`elsewhere`). That is what makes an ad-hoc `kate` and a profile's Kate
+  find each other, so it stays; the test gives each app its own fake binary
+  (`waypipetest.Fake.App`).
+
+## T0 results (partial, 2026-12-11)
+
+Run in a NixOS VM with Plasma 6 (Kate 26.04, Qt 6.11, waypipe 0.11).
+User `kraal` played home, with a live Plasma Wayland session. User
+`laptop` (lingering, its own systemd session bus, no desktop) played the
+laptop, reached over SSH on localhost. tether's real launch script ran
+over a ControlMaster with a `-R` socket forward, as the daemon will run
+it. Not covered: Flatpak (not installed in the VM), JetBrains (needs an
+account), the lid switch (needs hardware), `dbus = "filtered"`, and wprs.
+
+- **The basic flow works.** ControlMaster, then `-O forward -R` of the
+  socket, then the launch script: Kate's window shows at home as
+  `[laptop] … — Kate`, input works both ways, and the registry entry is
+  written and removed.
+- **The stale socket must be removed before forwarding again.** After a
+  dropped connection the old remote socket stays, and `-O forward -R`
+  fails ("remote port forwarding failed for listen path").
+  `StreamLocalBindUnlink` only covers this when it's set in the remote's
+  *sshd* config. `SocketScript` removing it first is required, not
+  optional.
+- **Some apps daemonize, which breaks process tracking.** Kate (and
+  KWrite) call `daemon()`: the launched process exits 0 at once, and a
+  child that has called `setsid()` carries on. So:
+  - the launch script reports `app_exit=0` straight away;
+  - the end-of-run group kill misses the app (it left the group), or
+    kills it before it maps a window;
+  - `dbus-run-session` exits with its direct child and takes the
+    private bus away from the app;
+  - waypipe's main process exits too, while a `server-conn` child keeps
+    the window alive. The window ends up outside anything tether
+    tracks.
+
+  `kate -b` stops Kate daemonizing. Apps that detach need either
+  per-app knowledge (Kate/KWrite: add `-b`, e.g. from `app import`), or
+  tracking by something that follows detached children, such as a
+  `systemd-run --user --scope` unit (cgroup) per app.
+
+  **Decision (for T5):** run each app in its own `systemd-run --user
+  --scope` unit and track it by the scope: "still running" means the
+  scope has processes, and stopping signals the scope. Under `isolated`,
+  start a `dbus-daemon` inside the scope in place of `dbus-run-session`,
+  so a detached app keeps its bus. Where the remote has no user systemd,
+  fall back to the current process-group tracking. `tether app import`
+  adds `-b` for Kate/KWrite either way.
+- **Under `dbus = "session"` a hand-off can be silent.** With a Kate
+  already on the laptop's session bus, `kate -b file` hands the file to
+  it (drawn on the laptop's screen) and then *blocks* until it's closed,
+  so tether sees a running app with no window. The 3-second hand-off
+  check can't catch this. Under `isolated` there's no hand-off.
+- **Portals start on the private bus.** Under `isolated`,
+  `xdg-desktop-portal` is D-Bus-activated by the private bus, not via
+  systemd, so it gets waypipe's display. Kate's File › Open came up at
+  home (Qt's own dialog: the remote session has no KDE platform theme).
+  `portal = "auto"` works for this case.
+- **A clean quit can prompt.** `qdbus org.kde.kate /MainApplication quit`
+  makes Kate ask "save or discard?" for modified documents, at home. If
+  nobody answers within `quit_timeout`, waypipe is stopped and the
+  edits are lost. An explicit `tether app stop` should therefore wait
+  for the app as long as it takes, like closing its window, and use the
+  timeout only when the connection is gone. **Decision (for T5):** do
+  that.
+- **Default `dbus` mode. Decision:** `isolated`, given the silent
+  hand-off under `session` described above.
+- **A dropped connection loses unsaved work in Qt apps.** Kate aborted
+  (KCrash) within 2s of the connection dying, and its swap file for the
+  modified document was empty, so nothing was recoverable. The
+  "clean quit on EOF saves state" idea doesn't hold for Qt apps on
+  plain waypipe.
+- **`QT_WAYLAND_RECONNECT=1` doesn't help on plain waypipe.** Kate tries
+  to reconnect at once. waypipe's display socket accepts, but its new
+  `server-conn` can't reach the forward while the link is down, so the
+  connection breaks again and Kate crashes. Surviving a drop would need
+  something on the remote to hold the app's Wayland connection open and
+  re-link it later. That's what waypipe's removed reconnect feature did,
+  and it belongs with T17/T19 or the follow-ups.
+- **No orphans after a drop.** Within 2s of killing the ControlMaster,
+  the launch script, waypipe, the app and the registry entry were all
+  gone on the remote (for an app that doesn't daemonize).
+- **The sleep inhibitor needs setup on the remote.** Run from an SSH
+  session, `systemd-inhibit --what=sleep:idle` is refused by polkit
+  ("requires interactive authentication"), because only the active seat
+  session is allowed by default. PowerDevil (Plasma 6) doesn't implement
+  `org.freedesktop.PowerManagement.Inhibit` ("no slot matched"). Plan: a
+  polkit rule allowing `org.freedesktop.login1.inhibit-block-sleep` and
+  `inhibit-block-idle` for the user, shipped by the NixOS module and
+  checked by doctor. Whether that also covers the lid switch under
+  PowerDevil still needs real hardware.
+
+  **Decision: keeping the laptop awake is opt-in.** With the rule in
+  place, any remote app left open (including one forgotten on a home
+  machine) would keep the laptop from sleeping, which isn't always
+  wanted. So the NixOS option for the polkit rule
+  (`tether.remote.waypipe.keepAwake`) defaults to off. Without the rule,
+  the script's `systemd-inhibit` call fails harmlessly and the laptop
+  sleeps as configured. Doctor reports which applies rather than
+  warning.
+
 ## Open questions and risks (check first in Phase 1)
 
 - **Reconnect** (answered 2026-12-11): the Rust rewrite of waypipe (≥0.10)
@@ -1257,11 +2010,13 @@ apps that need it.
   plus `restart="on-failure"` brings them back through their own session
   restore. Keeping in-memory state across a drop needs T17 or T19, or the Qt
   reconnect idea in T0 for Qt apps.
-- **Version skew** between home and laptop waypipe: decide whether doctor
-  should only warn, or whether `app.run` should refuse to launch.
-- **Default `dbus` mode**: choose between `isolated`, `filtered` and
-  `session` after the T0 tests. With the move check in place, `isolated` is
-  no longer needed to avoid hand-offs, and it costs stored credentials.
+- **Version skew** between home and laptop waypipe (answered in T7): doctor
+  warns when major.minor differs; `app.run` doesn't refuse.
+- **Default `dbus` mode** (answered in T0): `isolated`, because under
+  `session` a hand-off to a copy already on the laptop can be silent. Still
+  to check on real machines: whether apps on a private bus lose stored
+  credentials (keyring logins for Teams/Slack); `dbus = "session"` on that
+  app is the fallback.
 - **xpra (T17)**: check these before starting T17:
   - Whether `xpra start --bind=<path>` plus `xpra attach socket://` works
     through a forwarded Unix socket with the xpra versions in nixpkgs.
@@ -1283,6 +2038,23 @@ apps that need it.
 - **Laptop sleep**: whether the inhibitor is enough with the lid closed.
 
 ## Follow-ups (not in scope)
+
+- **Keeping unsaved work across a dropped connection** (T0: Qt apps abort
+  as soon as their Wayland connection breaks, and `QT_WAYLAND_RECONNECT`
+  doesn't help on plain waypipe). Options, roughly cheapest first:
+  - Try `waypipe-c`, the legacy C build that still has reconnect
+    support: whether nixpkgs packages it, whether `--reconnect` holds up
+    through a ControlMaster forward, and whether it can coexist with
+    0.11 on the same machines. Untested.
+  - App-level saving: document turning down Kate's swap-file sync
+    interval, and check how JetBrains IDEs fare (they save on losing
+    focus by default, which may already cover them).
+  - Move the apps that matter to a backend that survives a disconnect:
+    xpra (T17) or wprs (T19), at the cost of software rendering.
+  - A relay of tether's own on the remote that holds each app's Wayland
+    connection through an outage and re-links it to a new `waypipe
+    server` connection when home comes back. This is substantial work,
+    roughly what waypipe's removed reconnect feature did.
 
 - Forward desktop notifications from isolated apps
   (`org.freedesktop.Notifications` proxy).

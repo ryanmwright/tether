@@ -59,6 +59,37 @@ in
         '';
       };
     };
+
+    waypipe = {
+      enable = lib.mkEnableOption ''
+        running remote apps for tether (`[[profiles.NAME.apps]]`, `tether app run`):
+        installs waypipe, and dbus-daemon for the apps' private buses
+      '';
+
+      package = lib.mkPackageOption pkgs "waypipe" { };
+
+      x11 = lib.mkEnableOption ''
+        X11 apps (`x11 = true` on an app): installs xwayland-satellite, which
+        waypipe runs to give the app an X server
+      '';
+
+      keepAwake = {
+        enable = lib.mkEnableOption ''
+          keeping this machine awake while remote apps run. A polkit rule lets
+          {option}`tether.remote.waypipe.keepAwake.users` block sleep and idle
+          from an SSH session, which tether's launch script does while an app
+          runs. Off by default: an app left open elsewhere would keep this
+          machine from sleeping
+        '';
+
+        users = lib.mkOption {
+          type = with lib.types; listOf str;
+          default = [ ];
+          example = [ "alice" ];
+          description = "Users whose remote apps keep this machine awake.";
+        };
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable (
@@ -119,6 +150,38 @@ in
           if [ -n "$SSH_CONNECTION" ]; then
             export SSH_AUTH_SOCK="$(${pkgs.gnupg}/bin/gpgconf --list-dirs agent-ssh-socket)"
           fi
+        '';
+      })
+
+      (lib.mkIf cfg.waypipe.enable {
+        environment.systemPackages = [
+          cfg.waypipe.package
+          pkgs.dbus
+        ];
+      })
+
+      (lib.mkIf cfg.waypipe.x11 {
+        environment.systemPackages = [ pkgs.xwayland-satellite ];
+      })
+
+      (lib.mkIf cfg.waypipe.keepAwake.enable {
+        assertions = [
+          {
+            assertion = cfg.waypipe.keepAwake.users != [ ];
+            message = "tether.remote.waypipe.keepAwake.users: name the users whose remote apps keep this machine awake.";
+          }
+        ];
+        # By default only the active seat session may block sleep; tether's
+        # apps run from an SSH session.
+        security.polkit.enable = true;
+        security.polkit.extraConfig = ''
+          polkit.addRule(function(action, subject) {
+            if ((action.id == "org.freedesktop.login1.inhibit-block-sleep" ||
+                 action.id == "org.freedesktop.login1.inhibit-block-idle") &&
+                ${builtins.toJSON cfg.waypipe.keepAwake.users}.indexOf(subject.user) >= 0) {
+              return polkit.Result.YES;
+            }
+          });
         '';
       })
     ]

@@ -16,6 +16,9 @@ your SSH connections to dev machines up and manages what flows over them:
   goes away)
 - **Kubernetes volumes** (PersistentVolumeClaims) mounted here, with
   `kubectl` running on your jump box or on this machine
+- **Remote apps**: apps running on a host, shown here as ordinary windows
+  (waypipe over the same connection), with launcher entries and taskbar
+  icons, and moved between machines on request
 
 You drive it from the CLI, a terminal UI, or a system tray icon. It uses your
 system OpenSSH, so everything in `~/.ssh/config` (`ProxyJump`, keys, FIDO
@@ -23,8 +26,9 @@ tokens, `known_hosts`) works as it already does.
 
 > **Status: early development.** Connections, port forwards (`L`/`R`/`D`,
 > TCP and Unix sockets), automatic reconnects, gpg-agent forwarding, directory
-> mounts, USB sharing, lent SSH keys, Kubernetes volume mounts, profiles, `tether doctor`, the CLI, the terminal UI and
-> the tray icon work today. See [PLAN.md](PLAN.md) for the roadmap.
+> mounts, USB sharing, lent SSH keys, Kubernetes volume mounts, remote apps,
+> profiles, `tether doctor`, the CLI, the terminal UI and the tray icon work
+> today. See [PLAN.md](PLAN.md) for the roadmap.
 
 ## Contents
 
@@ -41,6 +45,7 @@ tokens, `known_hosts`) works as it already does.
 - [USB devices](#usb-devices)
 - [Lending SSH keys](#lending-ssh-keys)
 - [Kubernetes volumes](#kubernetes-volumes)
+- [Remote apps (waypipe)](#remote-apps-waypipe)
 - [Terminal UI](#terminal-ui)
 - [Tray icon](#tray-icon)
 - [CLI](#cli)
@@ -93,7 +98,7 @@ tether's connections; tether only opens the forwards you ask it for.
 ## Installation
 
 Requirements on the local machine: Linux, OpenSSH, and (for the features that
-use them) `gpg` and `sshfs`/FUSE.
+use them) `gpg`, `sshfs`/FUSE, and waypipe with a Wayland desktop.
 
 ### Nix + home-manager (NixOS or any other distro)
 
@@ -188,6 +193,8 @@ All module options:
 | `programs.tether.tray.enable` | `false` | Start the [tray icon](#tray-icon) with the graphical session. |
 | `programs.tether.tray.extraArgs` | `[]` | Extra `tether tray` arguments, e.g. `--terminal`. |
 | `programs.tether.service.path` | see below | `PATH` for the daemon, used to find `ssh`, `sshfs`, `gpgconf` and `fusermount3`. |
+| `programs.tether.waypipe.enable` | `true` | Put waypipe on the daemon's `PATH` (before `service.path`), for remote apps. Not added to `home.packages`. |
+| `programs.tether.waypipe.package` | `pkgs.waypipe` | The waypipe package to use. |
 
 `service.path` defaults to
 `~/.nix-profile/bin:/run/wrappers/bin:/usr/local/bin:/usr/bin:/bin` (the first
@@ -347,7 +354,10 @@ options = ["reconnect"]
 |---|---|---|---|
 | `reconnect_backoff` | string | `"1s..60s"` | Reconnect delay range `"min..max"`, or a single duration for a fixed delay. Go duration syntax (`500ms`, `10s`, `2m`). |
 | `check_targets` | bool | `true` | Check every 30 seconds that forwards' targets answer. See [target checks](#forwarding-and-proxies). |
-| `local_host` | bool | `true` | Offer the built-in host `local` (Kubernetes volume mounts with `kubectl` on this machine) when `kubectl` is installed. |
+| `local_host` | bool | `true` | Offer the built-in host `local` (this machine: Kubernetes volume mounts with `kubectl` here, and apps on its own screen) when `kubectl` is installed or a profile uses it. |
+| `waypipe` | string | `"waypipe"` | The waypipe binary here, for remote apps. |
+| `waypipe_args` | list of strings | `["--compress=lz4"]` | waypipe options for every remote app. See [Performance](#performance). |
+| `desktop_entries` | bool | `true` | Write launcher entries for apps, which also give their windows taskbar icons. With `false`, tether writes nothing outside its own directories. |
 
 **`[hosts.<name>]`**: a machine you connect to. Names may contain letters,
 digits, `.`, `_` and `-`.
@@ -357,11 +367,11 @@ digits, `.`, `_` and `-`.
 | `ssh` | string | the host's name | Destination passed to `ssh`: an alias from `~/.ssh/config`, or `user@host`. Put bastions, ports, users and keys in `~/.ssh/config` (e.g. `ProxyJump`). |
 | `autoconnect` | bool | `false` | Connect when the daemon starts and after network changes. |
 | `display_name` | string | | Shown for the host in the tray, its notifications, the terminal UI and command output instead of its name, e.g. when the name is an IP address; `tether status` lists both. Commands and profiles still take the name. |
-| `local` | bool | `false` | This machine, with no SSH: only Kubernetes volume mounts, `kubectl` run here. |
+| `local` | bool | `false` | This machine, with no SSH: only Kubernetes volume mounts (`kubectl` run here) and apps on its own screen. |
 | `kube` | table | | How to run `kubectl` there and what helper pods look like. See [Kubernetes volumes](#kubernetes-volumes). |
 
 **`[profiles.<name>]`**: a named bundle of forwards, gpg, mounts, USB
-devices and lent keys on one host. Several profiles on the same host share one SSH connection.
+devices, lent keys and apps on one host. Several profiles on the same host share one SSH connection.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
@@ -373,6 +383,7 @@ devices and lent keys on one host. Several profiles on the same host share one S
 | `mounts` | list of tables | `[]` | Directory mounts; see below. |
 | `usb` | list of strings | `[]` | USB devices to share: bus IDs (`"1-2"`) or `vendor:product` (`"1050:0407"`). See [USB devices](#usb-devices). |
 | `authorized_keys` | list of tables | `[]` | Public keys the host accepts while the profile is up; see below and [Lending SSH keys](#lending-ssh-keys). |
+| `apps` | list of tables | `[]` | Apps to run on the host, shown here; see below and [Remote apps](#remote-apps-waypipe). |
 
 **Forward specs** (`forwards`):
 
@@ -411,6 +422,31 @@ Shorthands (`5432`, `8080:3000`, `db.internal:5432`), the names `socks`,
 | `from` | string | Only accept the key from these addresses or names (sshd's `from="…"`), e.g. `"10.0.0.7"`. |
 | `restrict` | bool | No port, agent or X11 forwarding and no pty for the key (sshd's `restrict`). |
 
+**`[[profiles.<name>.apps]]`**: apps to run on the host and show here. See
+[Remote apps](#remote-apps-waypipe).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | required | Unique within the profile: lowercase letters, digits and `-`. The app's ID is `PROFILE/NAME`. |
+| `command` | list of strings | | The command and its arguments. Exactly one of `command`, `flatpak` and `desktop_entry`. |
+| `flatpak` | string | | A Flatpak app ID, e.g. `"org.gnome.Meld"`. |
+| `desktop_entry` | string | | A `.desktop` file ID on the host, without `.desktop`, e.g. a JetBrains Toolbox IDE's `"jetbrains-datagrip-a1b2c3"`. |
+| `args` | list of strings | `[]` | Added to what the above runs. |
+| `label` | string | `name` | Shown in launchers, the tray, the terminal UI and questions. |
+| `icon` | string | fetched from the host | An icon name or file for the launcher entry. |
+| `app_id` | string | detected | The window's Wayland app_id, for taskbar icons. Set it when `doctor` says the detected one is a guess. |
+| `desktop` | bool | `true` | Show it in the launcher. With `false`, a hidden entry still gives its windows their icon. |
+| `autostart` | bool | `false` | Start it when the profile comes up. |
+| `restart` | `"never"` or `"on-failure"` | `"never"` | Start it again after it crashes or the connection drops. |
+| `move` | `"ask"`, `"auto"` or `"never"` | `"ask"` | When it's open elsewhere: offer to move it here, move it without asking, or start another copy. |
+| `dbus` | `"isolated"` or `"session"` | `"isolated"` | A private D-Bus session, or the host desktop's. See [D-Bus and file dialogs](#d-bus-and-file-dialogs). |
+| `portal` | `"auto"` or `"none"` | `"auto"` | `"none"`: the toolkit's own file dialogs instead of xdg-desktop-portal. |
+| `x11` | bool | `false` | Let it draw with X11 too, through xwayland-satellite on the host. |
+| `env` | table | `{}` | Environment variables for it, e.g. `{ QT_SCALE_FACTOR = "1.5" }`. |
+| `waypipe_args` | list of strings | `[]` | Options for waypipe on the host, after `defaults.waypipe_args`. |
+| `quit` | list of strings | | A command, run on the host, that asks it to quit cleanly, in place of tether's usual way (D-Bus for KDE apps, otherwise SIGTERM). |
+| `quit_timeout` | duration | `"10s"` | How long it gets to quit when the connection is about to go. A stop you ask for waits as long as it takes. |
+
 Unknown keys are errors (so typos are caught), and every problem is reported
 at once. Check a file without touching the daemon:
 
@@ -434,9 +470,9 @@ and on reload to hosts and profiles that are new or newly marked
 ### Remote machines
 
 Remotes need only `sshd`. gpg forwarding needs a little remote setup (below),
-local-to-remote mounts need `sshfs` and FUSE there, and USB sharing needs
-`usbip` with root access. Run
-`tether doctor HOST` to check a host.
+local-to-remote mounts need `sshfs` and FUSE there, USB sharing needs
+`usbip` with root access, and remote apps need waypipe and `dbus-daemon` there
+([setup](#setting-up-a-remote-2)). Run `tether doctor HOST` to check a host.
 
 ## Forwarding and proxies
 
@@ -643,6 +679,12 @@ mounting your local directories there:
   # tether.remote.gpg.enable = true;       # default
   # tether.remote.gpg.sshAuthSock = true;  # default
   # tether.remote.mounts.enable = true;    # default: sshfs + FUSE for local-to-remote mounts
+  # tether.remote.waypipe.enable = true;   # remote apps: waypipe and dbus
+  # tether.remote.waypipe.x11 = true;      # xwayland-satellite, for apps with x11 = true
+  # tether.remote.waypipe.keepAwake = {    # let your remote apps keep this machine from sleeping
+  #   enable = true;
+  #   users = [ "alice" ];
+  # };
 }
 ```
 
@@ -1026,6 +1068,286 @@ echo "you ALL=(root) NOPASSWD: /usr/sbin/usbip" | sudo tee /etc/sudoers.d/tether
 `tether doctor HOST` checks both sides when the host has USB devices to
 share.
 
+## Remote apps (waypipe)
+
+Run an app on a host and use its windows here, as ordinary windows on your
+desktop: in the taskbar with their own icons, in alt-tab, resizable,
+copy-and-paste included. The windows go through
+[waypipe](https://gitlab.freedesktop.org/mstoeckl/waypipe) over the host's
+SSH connection. It's meant for a machine you work on in two places: Kate,
+an IDE or a file manager running on the laptop at the office, shown at home.
+
+```toml
+[profiles.office]
+host = "laptop"
+
+[[profiles.office.apps]]
+name = "kate"
+command = ["kate"]
+label = "Kate"               # in launchers, the tray and questions; default: name
+
+[[profiles.office.apps]]
+name = "datagrip"
+desktop_entry = "jetbrains-datagrip-a1b2c3"   # a JetBrains Toolbox IDE
+
+[[profiles.office.apps]]
+name = "meld"
+flatpak = "org.gnome.Meld"
+```
+
+```console
+$ tether app run office/kate
+office/kate: running
+$ tether app run laptop -- konsole
+laptop:konsole: running
+$ tether app ls
+APP             HOST    FROM    STATE      DETAIL
+office/kate     Office  office  running    since 09:30:12
+office/meld     Office  office  available
+laptop:konsole  Office  ad-hoc  running    since 09:31:40
+$ tether app stop office/kate
+office/kate: asked to quit
+```
+
+Windows' titles start with the host's display name (`[Office] notes.txt —
+Kate`). `app run` brings the profile up, or connects the host for a command
+run ad hoc, and returns once the app runs. Each app also gets an entry in your
+desktop's launcher, "Kate (Office)", which works whether the profile is up
+or not, so you can pin it to the taskbar. The tray and the terminal UI list
+each host's apps, with a click or `enter` to run one.
+
+**Stopping an app asks it to quit**, the way closing its window does: it may
+ask whether to save first, and the question shows here. `app ls` shows it as
+`stopping` until it's gone. Taking the profile down, disconnecting the host or
+stopping the daemon asks every app to quit too, and gives each `quit_timeout`
+(10 seconds by default) before its windows go away.
+
+**Finding apps to add.** `tether app import laptop` lists the apps installed
+on the host (its menu entries) and how tether would run each.
+`tether app import laptop org.kde.kate` prints the config for one, and
+`--write` adds it to the config file.
+
+### Kinds of apps
+
+Each app sets one of:
+
+| Key | Runs | Use it for |
+|---|---|---|
+| `command` | The command as given, found on the host's `PATH` after its login profile (`/etc/profile`, `~/.profile`). | Most apps. |
+| `flatpak` | `flatpak run --socket=wayland <id>`, with the app's `env` passed in. | Flatpaks. |
+| `desktop_entry` | The host's `<id>.desktop` file's `Exec`, read at each launch. | JetBrains Toolbox IDEs: Toolbox rewrites the entry when it updates an IDE, so the config keeps working. |
+
+`args` are added to any of them. Apps run in the host's login environment
+with Wayland chosen for every toolkit (`QT_QPA_PLATFORM=wayland`,
+`GDK_BACKEND=wayland`, `MOZ_ENABLE_WAYLAND=1`,
+`ELECTRON_OZONE_PLATFORM_HINT=wayland`), plus the app's `env`.
+
+**Apps that only draw with X11** (a JetBrains IDE without its Wayland
+toolkit, some Flatpaks) need `x11 = true`: waypipe then runs
+[xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite) on the
+host to give the app an X server, carried through waypipe like the rest.
+For JetBrains IDEs the Wayland toolkit is better: on the host, add
+`-Dawt.toolkit.name=WLToolkit` in the IDE's Help → Edit Custom VM Options
+(it lasts through Toolbox updates). `tether doctor` says which IDEs need one
+or the other.
+
+### One copy of each app
+
+An app from a profile runs in one place at a time. If it's open on the host
+itself, or shown on another machine through tether, `app run` offers to close
+it there and open it here:
+
+```console
+$ tether app run office/kate
+Kate is open on Office. Close it there and open it here? It's asked to quit; unsaved work there, and anything it holds only in memory, may be lost. [y/N] y
+office/kate: closing it there...
+office/kate: running
+```
+
+It's asked to quit as above, so apps that restore their session come back as
+they were: Kate with its documents, a JetBrains IDE with its project and
+tabs. What only lived in memory (undo history, query results) is lost, which
+is why it asks. `--yes` skips the question, and `--force` kills it there if it
+doesn't quit within its `quit_timeout`. Launcher entries ask with a
+notification instead. The machine that lost the app shows it as `elsewhere`
+("moved to home-pc"), and doesn't start it again on its own.
+
+Set `move` on the app: `"ask"` (the default), `"auto"` (move without
+asking) or `"never"` (always start another copy, for apps like Konsole where
+several are normal). Commands run ad hoc never check.
+
+**Bringing it back to the laptop** works the same way, with tether on the
+laptop too and the same apps in a profile on its built-in `local` host:
+
+```toml
+# On the laptop
+[profiles.here]
+host = "local"
+
+[[profiles.here.apps]]
+name = "kate"
+command = ["kate"]
+label = "Kate"
+```
+
+Apps on the `local` host run on the laptop's own screen, without waypipe,
+and outlive the daemon. Their launcher entries are named "Kate (here)".
+Opening Kate from that entry closes the copy shown at home and opens it on the
+laptop. The laptop's own menu entry doesn't check, so pin tether's entries
+for apps you move around.
+
+### When the connection drops
+
+waypipe can't keep an app's windows through a dropped connection, so the
+apps close: tether shows them as `lost`, and the host makes sure nothing is
+left running. Apps that save as they go, or restore their session, lose
+little. **Qt apps such as Kate lose unsaved changes**: they quit as soon as
+their display goes away. Save often, or keep long edits on the machine
+you're at.
+
+`restart = "on-failure"` starts an app again when the connection comes back,
+and after it crashes (giving up after 3 failures in a minute).
+`autostart = true` starts it whenever the profile comes up.
+
+### Launcher entries and taskbar icons
+
+For each app, tether writes `~/.local/share/applications/tether-<profile>-<name>.desktop`
+with the app's icon, fetched from the host. The entry runs
+`tether app run --notify PROFILE/APP`, which reports problems and asks
+questions as notifications. `desktop = false` keeps an app out of the
+launcher.
+
+The same entries give remote windows their own taskbar icons instead of the
+generic Wayland one: they match the window's app_id, which tether works out
+from the host's `.desktop` files. When `tether doctor` says an app_id is a
+guess and the taskbar shows the generic icon, set `app_id` on the app. To
+find it, start the app and look at the "Desktop file name" or "Window class"
+in Plasma's window rules (right-click the title bar → More Actions →
+Configure Special Window Settings → Detect Window Properties).
+
+`defaults.desktop_entries = false` turns all of this off; tether then writes
+nothing outside its own directories.
+
+### D-Bus and file dialogs
+
+Each app gets a private D-Bus session by default (`dbus = "isolated"`). That
+keeps it from handing its work to a copy running on the host's own desktop,
+and makes its file dialogs (through xdg-desktop-portal) open here. The cost:
+it can't reach the host's KWallet or secret service, so saved passwords
+aren't there, and its desktop notifications go nowhere.
+
+`dbus = "session"` uses the host desktop's session bus instead: wallets
+work, but portal dialogs, wallet prompts and notifications show up on the
+host's own screen. If a file dialog doesn't come up here, try
+`portal = "none"`, which makes GTK and Qt apps use their own dialogs.
+
+### Setting up this machine
+
+You need a Wayland desktop (KDE Plasma, GNOME, Sway, …) and waypipe for the
+daemon. The home-manager module puts waypipe on the daemon's `PATH`
+without installing it for you (`programs.tether.waypipe.enable`, on by
+default). Elsewhere, install your distribution's `waypipe` package. The
+windows open on the display of whatever asked for them (`tether app run`,
+the tray, a launcher entry). A daemon started some other way uses its own
+`WAYLAND_DISPLAY`, or the first display it finds.
+
+### Setting up a remote
+
+The host needs:
+
+- **waypipe**, with the same major and minor version as here (0.11 with 0.11).
+- **`dbus-daemon`**, for apps' private buses (`dbus = "isolated"`).
+- **User systemd reachable from SSH sessions**: `loginctl enable-linger` for
+  your user, if you're not always logged in there. tether runs each app in a
+  systemd scope, which is how it keeps track of apps that fork into the
+  background (Kate does) and stops all of an app. Without it, apps that fork
+  aren't tracked; `tether app import` adds `-b` to Kate and KWrite for that
+  case.
+- **`xwayland-satellite`**, only for apps with `x11 = true`.
+
+On NixOS, with the [remote module](#nixos-remotes):
+
+```nix
+tether.remote = {
+  enable = true;
+  waypipe.enable = true;   # waypipe and dbus
+  waypipe.x11 = true;      # xwayland-satellite, for x11 = true apps
+};
+```
+
+**Keeping the host awake.** While apps run, tether asks the host not to sleep
+or go idle (`systemd-inhibit`), but by default a user can't do that from an
+SSH session, so the host sleeps as it's set to. To let it, allow it in polkit:
+on NixOS, `tether.remote.waypipe.keepAwake = { enable = true; users = [ "you" ]; }`.
+It's off by default because an app left open on another machine would then
+keep the laptop awake for good.
+
+`tether doctor laptop` checks both sides, and each app:
+
+```console
+$ tether doctor laptop
+local
+  ok    ssh              OpenSSH_10.6p2, OpenSSL 3.6.5 29 Sep 2026
+  ok    waypipe          waypipe 0.11.0 (/home/you/.nix-profile/bin/waypipe)
+  ok    wayland display  wayland-0 (the caller's)
+  ok    waypipe client   starts, and listens for laptop's apps
+…
+remote
+  ok    remote waypipe      waypipe 0.11.0
+  ok    runtime dir         /run/user/1000
+  ok    dbus-daemon         /run/current-system/sw/bin/dbus-daemon, for apps' private buses
+  skip  xwayland-satellite  no app has x11 = true
+  ok    user systemd        systemd 260.5: each app runs in a scope of its own
+  ok    sleep               laptop sleeps as it's set to, even while its apps show here
+
+apps
+  ok  office/kate    app_id org.kde.kate, icon /run/current-system/sw/share/icons/hicolor/scalable/apps/kate.svg
+  ok  office/gedit   app_id org.gnome.gedit, icon /home/you/.nix-profile/share/icons/hicolor/256x256/apps/org.gnome.gedit.png
+```
+
+### Teams, Slack and screen sharing
+
+Run chat and video apps here, not through tether: as web apps in your
+browser, or Flatpaks. They're cloud services, so nothing is lost by running
+them locally, and calls use this machine's microphone and camera. Screen
+sharing works with remote apps too: their windows are ordinary local windows,
+so you can share one of them, or your whole screen.
+
+### Performance
+
+`defaults.waypipe_args` (default `["--compress=lz4"]`) go to waypipe on the
+host for every app, and each app's `waypipe_args` after them:
+
+- `--compress=zstd=5` for a slow connection: less data, more CPU.
+- `--video=h264,hw` for video-heavy apps: encode the window as H.264 on the
+  host's GPU. (A bare `--video=hw` doesn't pick a codec.)
+- `--no-gpu` if the host's GPU causes trouble.
+
+### Troubleshooting
+
+- **"exited immediately — probably handed off to an instance already running
+  on the remote".** The app passed its work to a copy already running on the
+  host and quit; that copy is on the host's own screen. It happens with
+  `dbus = "session"` (KDE apps), with JetBrains IDEs (a lock in their config
+  directory) and with browsers (a profile lock). Close it there, or let
+  tether move it (`move = "ask"`, the default, for an app from a profile).
+- **Browsers:** give the remote browser its own profile
+  (`args = ["--profile", "/home/you/.mozilla/remote"]`, or Chromium's
+  `--user-data-dir=`) unless you move it between machines.
+- **An app that only draws with X11 doesn't open.** Set `x11 = true`, or for
+  a JetBrains IDE add `-Dawt.toolkit.name=WLToolkit` (see
+  [Kinds of apps](#kinds-of-apps)). `tether app logs ID` shows what it printed.
+- **The app closed when the connection dropped.** waypipe can't keep it; see
+  [When the connection drops](#when-the-connection-drops).
+- **A file dialog, password prompt or notification shows on the host's
+  screen.** That's `dbus = "session"`; see [D-Bus and file dialogs](#d-bus-and-file-dialogs).
+- **The generic Wayland icon in the taskbar.** Set `app_id`; see
+  [Launcher entries and taskbar icons](#launcher-entries-and-taskbar-icons).
+- **The same app from two hosts** gets two launcher entries ("Kate (dev1)",
+  "Kate (dev2)"), and titles say which is which, but the taskbar groups their
+  windows together: both have the app_id `org.kde.kate`.
+- `tether app logs ID [-f]` shows an app's output from its latest run.
+
 ## Terminal UI
 
 `tether tui` shows everything live and lets you change it with single keys:
@@ -1052,11 +1374,11 @@ enter disconnect · a add… · c connect to… · d doctor · ? help · q quit
 | Key | Action |
 |---|---|
 | `↑`/`k`, `↓`/`j` | Move |
-| `enter`, `space` | Toggle: connect/disconnect a host, activate/deactivate a profile, remove an ad-hoc forward or mount, share a USB device or stop sharing it. The footer says which |
+| `enter`, `space` | Toggle: connect/disconnect a host, activate/deactivate a profile, remove an ad-hoc forward or mount, share a USB device or stop sharing it, run an app. The footer says which |
 | `u` | Bring the selection up now; on a failed host, retry without waiting |
-| `x` | Take the selection down; on an ad-hoc host that's already down, forget it |
+| `x` | Take the selection down; on an ad-hoc host that's already down, forget it; on an app, ask it to quit |
 | `c` | Connect to a host that isn't in the config: `NAME [SSH-DEST]` |
-| `a`, `+` | Add to the selected host: every kind of forward and proxy, Kubernetes services and claims, mounts, USB, gpg. Each entry explains itself and opens a short form that previews the result. "Type a forward spec…" (`x` in the menu) takes any spec or shorthand. In the mount forms, path fields browse as you type, here or on the host: the directories matching what's typed are listed below, `↑`/`↓` pick one, `→` opens it, `←` goes up (typing a path works as before). "Share a USB device" lists every device here |
+| `a`, `+` | Add to the selected host: every kind of forward and proxy, Kubernetes services and claims, mounts, USB, gpg. Each entry explains itself and opens a short form that previews the result. "Type a forward spec…" (`x` in the menu) takes any spec or shorthand. In the mount forms, path fields browse as you type, here or on the host: the directories matching what's typed are listed below, `↑`/`↓` pick one, `→` opens it, `←` goes up (typing a path works as before). "Share a USB device" lists every device here. "Run an app on HOST" (`w`) runs a command there with its windows here |
 | `y` | Copy the selected forward's local address |
 | `o` | Open the selected forward in the browser |
 | `m` | Add an ad-hoc mount on the selected host: `SRC DST`, one side `remote:PATH`; or `pvc:[CONTEXT/]NS/CLAIM [DST]` |
@@ -1071,6 +1393,11 @@ enter disconnect · a add… · c connect to… · d doctor · ? help · q quit
 
 Forwards that come from a profile can't be removed on their own; deactivate
 the profile (or edit the config) instead.
+
+Each host lists its **apps** under it, with their state: `enter` runs one
+from a profile, `x` asks a running one to quit. If the app is open on another
+machine, a box asks whether to move it here (`y`), move it and kill it there
+if it doesn't quit in time (`f`), or leave it (`n`).
 
 Below the profiles, **USB DEVICES** lists the devices plugged in here and
 where each one is shared. `enter` on a device shares it with the connected
@@ -1116,11 +1443,17 @@ summary heads the menu.
   if missing). "Mount local directory on HOST…" opens a folder picker, then
   asks where to mount it on the remote (default `~/<name>`). Like
   `tether mount add`, this connects the host if needed.
+- **Apps ▸** in each host's submenu lists its apps with their state. Click
+  one from a profile to run it on this display (if it's open on another
+  machine, a notification asks whether to move it here); a running one has
+  "Quit".
 - **USB devices**: each device plugged in here, with its state and the host
   it's shared with. Its submenu has a "Share with HOST" checkbox per host;
   tick one to share the device there, untick it to bring the device back.
-- **Desktop notifications** say when a connection drops or comes back, and
-  when a forward, mount or USB device fails. Later news about the same thing replaces the
+- **Desktop notifications** say when a connection drops or comes back; when a
+  forward, mount or USB device fails; when a running app fails (with "Run
+  again"), or a dropped connection closes apps; and when another machine
+  takes an app. Later news about the same thing replaces the
   earlier notification. Turn them off with `--no-notify`.
 
 If the daemon isn't running, the icon turns gray and the menu offers to start
@@ -1199,6 +1532,17 @@ tether usbip-helper               the privileged USB/IP helper (as root)
   --allow-user USER               who may share devices (repeatable)
 tether usbip-helper install       set it up as a systemd service (uses sudo)
 tether usbip-helper uninstall     remove that service
+tether app run PROFILE/APP        run an app from a profile, its windows here (brings the profile up)
+  -y, --yes                       if it's open elsewhere, move it here without asking
+  --force                         ... killing it there if it doesn't quit in time
+  --notify                        ask and report with notifications (launcher entries use it)
+tether app run HOST [--] CMD...   run a command on HOST, its windows here (connects the host)
+  --dbus isolated|session, --env K=V, --waypipe-arg ARG, --x11
+tether app ls                     apps active profiles offer, and those running
+tether app stop ID                ask an app to quit (PROFILE/APP or HOST:NAME)
+tether app logs ID [-f]           an app's output from its latest run
+tether app import HOST [ENTRY]    list the apps installed on HOST, or print the config for one
+  --write, --profile NAME, --name NAME, --all
 tether status [--json]            hosts, forwards and profiles
 tether status -w [--json]         keep running and show every change
 tether config check               validate the config file (no daemon needed)
@@ -1272,6 +1616,9 @@ well for status bars and scripts.
 | Socket | `$XDG_RUNTIME_DIR/tether/tether.sock` | `--socket` or `TETHER_SOCKET` |
 | SSH control sockets | `$XDG_RUNTIME_DIR/tether/ctl/<host>` | — |
 | Recent forwards and claims | `$XDG_STATE_HOME/tether/recent.json` (`~/.local/state/...`) | — |
+| Remote apps' output | `$XDG_RUNTIME_DIR/tether/apps/` (the last 5 runs of each) | — |
+| Launcher entries | `$XDG_DATA_HOME/applications/tether-*.desktop` (`~/.local/share/...`) | `defaults.desktop_entries = false` |
+| Apps' icons | `$XDG_DATA_HOME/tether/icons/<host>/` | — |
 | Log (on-demand daemon) | next to the socket, `daemon.log` | — |
 | Log (systemd) | the journal: `journalctl --user -u tether` | — |
 

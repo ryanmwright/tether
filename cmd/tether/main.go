@@ -58,6 +58,7 @@ func newRootCmd() *cobra.Command {
 		newFwdCmd(g),
 		newGPGCmd(g),
 		newMountCmd(g),
+		newAppCmd(g),
 		newKubeCmd(g),
 		newUSBCmd(g),
 		newUSBIPHelperCmd(),

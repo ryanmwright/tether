@@ -11,7 +11,7 @@ One binary, `tether`. `tether daemon` runs the daemon; every other subcommand is
 | SSH layer | Wrap system OpenSSH (one ControlMaster per host) |
 | Mounts | Live FUSE mounts (sshfs; reverse sshfs for local→remote) |
 | Platform (local side) | Linux only (systemd --user, D-Bus, FUSE available) |
-| Remote requirements | `sshd` only; `sshfs` + FUSE only for local→remote mounts; `usbip` + `vhci-hcd` + sudo only for USB. No remote agent. |
+| Remote requirements | `sshd` only; `sshfs` + FUSE only for local→remote mounts; `usbip` + `vhci-hcd` + sudo only for USB; waypipe + `dbus-daemon` only for remote apps. No remote agent. |
 | Local machine | Fedora + Nix + home-manager (primary). Also installable without Nix (`go install` / release binary). |
 | Remotes | Mostly NixOS (we ship a NixOS module for remote-side setup), some Debian (`doctor` prints manual fixes). |
 | GPG | Commit signing, `pass`/decryption, **and** gpg-agent as the SSH agent (forward the ssh socket too). |
@@ -19,6 +19,7 @@ One binary, `tether`. `tether daemon` runs the daemon; every other subcommand is
 | Kubernetes volumes | Helper pod + `kubectl exec sftp-server` piped to local sshfs; kubectl on a connected host (jump box) or on this machine (built-in `local` host). No in-cluster install, no ports. |
 | home-manager | Installs package + systemd user unit; generates `config.toml` only if `settings` is set, otherwise leaves a hand-edited file alone |
 | Autoconnect | Per host or profile `autoconnect` flag (start at login, reconnect on network change); otherwise on demand. |
+| Remote apps | waypipe over the host's ControlMaster (one client and socket forward per host, one ssh channel per app); one running copy per app, moved between machines by a clean quit and relaunch. No persistent sessions (waypipe ≥0.10 has no reconnect). |
 
 ## Architecture
 
@@ -36,7 +37,8 @@ One binary, `tether`. `tether daemon` runs the daemon; every other subcommand is
                     ├── ControlMaster process   ssh -MNf -S <sock> <host>
                     ├── forwards                ssh -S <sock> -O forward|cancel
                     ├── gpg forward             unix RemoteForward
-                    └── mounts                  sshfs / reverse-sshfs child processes
+                    ├── mounts                  sshfs / reverse-sshfs child processes
+                    └── apps                    waypipe client + -R socket, one ssh channel per app
 ```
 
 ### Core ideas
@@ -84,6 +86,16 @@ One binary, `tether`. `tether daemon` runs the daemon; every other subcommand is
 - **Classification:** `ReadWriteOnce` in use → node affinity to the consumer's node (+ tolerate all taints); `ReadWriteOncePod` in use → refused; Pending + `WaitForFirstConsumer` → mountable (the helper provisions it); Pending + `Immediate` → refused.
 - **Local host:** `openssh.StartLocal` is a Master whose commands run under `sh -c` here, so the kube code is the same for "via jump box" and "on the jump box". Only PVC mounts are allowed on it.
 - Unset context → kubectl's current one, resolved when the mount is added (if connected) so it stays on that cluster.
+
+### 6. Remote apps (waypipe; `internal/waypipe`, `internal/desktop`)
+- **Transport:** one `waypipe client` per host here, on the caller's Wayland display, and one `-R` forward of a remote socket (`$XDG_RUNTIME_DIR/tether-waypipe-<machine id>.sock`, stale ones removed first) to it on the host's master. Each app is one ssh channel on the master running a launch script (`app.sh`) that runs `waypipe server -- app`. The client and forward come and go with the first and last app.
+- **Lifetime:** the script's stdin is the tie to tether. A `stop` line asks the app to quit and waits as long as it takes (it may ask to save, at home); EOF (disconnect, daemon stop, lost connection) gives it `quit_timeout`. Clean quit is per kind: `quit` from the config, `qdbus … /MainApplication quit` for KDE apps, else SIGTERM. Where user systemd is reachable, each app runs in a `systemd-run --user --scope` (apps that fork, like Kate, stay tracked), and its private bus in a second scope. Otherwise, process groups.
+- **D-Bus:** `isolated` (default) starts a `dbus-daemon` inside waypipe, so the portal it activates draws here and the app can't hand off to a copy on the host's desktop; stopped once the app is gone (its services hold the display open). `session` uses the host's bus.
+- **One copy per app (move):** the script keeps a registry in `$XDG_RUNTIME_DIR/tether-apps/<app_id>` and, before launching, looks for the app there and among running processes (`ps`, `flatpak ps`, JetBrains homes). Found elsewhere: `ask` returns the question (`AppResult.Confirm`), `auto` moves it (SIGUSR1 to the other machine's script, which quits its app and exits 5: `elsewhere`). Apps on the `local` host run natively through the same script, so moves work both ways.
+- **Status and restarts:** `starting/running/stopping/exited/failed/lost/elsewhere`. Exit 0 within 3s is a hand-off to an existing copy. `restart = "on-failure"` relaunches after a crash or reconnect (3 failures a minute at most), `autostart` once per connection; neither touches an `elsewhere` app.
+- **Desktop integration:** a resolve mode of the script reports the app_id (desktop file ID, `StartupWMClass`, Flatpak ID, or the program's name as a guess) and the icon; tether writes `tether-<profile>-<name>.desktop` (launcher entry, `Exec=tether app run --notify`, plus hidden alias entries for other toolkits' app_ids) so remote windows get their taskbar icons.
+- **X11 apps:** `x11 = true` adds waypipe's `--xwls` (xwayland-satellite on the host).
+- Remote needs waypipe (same major.minor), `dbus-daemon`, optionally user systemd (lingering), xwayland-satellite and a polkit rule to keep it awake (NixOS: `tether.remote.waypipe.*`). Design, decisions and test results: [docs/design/waypipe-apps.md](docs/design/waypipe-apps.md).
 
 ## Config (`~/.config/tether/config.toml`)
 
@@ -142,6 +154,9 @@ internal/gpg/        gpg socket discovery + forwarding
 internal/mount/      sshfs + reverse-sshfs
 internal/usbip/      USB/IP: sysfs devices, the privileged helper, remote scripts
 internal/kube/       Kubernetes claims: kubectl, discovery, helper pods
+internal/waypipe/    remote apps: waypipe client, launch script (app.sh), doctor script
+internal/desktop/    .desktop entries and icons for remote apps
+internal/remotesh/   quoting and wrapping of remote shell scripts
 internal/tui/        Bubble Tea app
 nix/                 package, home-manager module (flake.nix at the root)
 ```
@@ -159,7 +174,7 @@ Libraries: `cobra` (CLI), `bubbletea`/`lipgloss`/`bubbles` (TUI), `BurntSushi/to
 6. ✅ **USB/IP:** privileged helper, `tether usb`, profile `usb = [...]`, TUI and tray sections, doctor checks, NixOS modules.
 7. ✅ **Kubernetes volumes:** `tether kube`, `pvc:` mounts, the built-in `local` host, TUI claim picker, tray picker + recent claims, doctor checks, flake `sftp-image`.
 8. ✅ **Forwarding round 2:** reverse SOCKS (`R:port`), HTTP proxy (`H:`, in-daemon, also SOCKS5, over a hidden `D` forward), Kubernetes forwards (`K:`, supervised `kubectl port-forward` + L forward), shorthands/names/labels, port 0 for local listeners, `forward.Describe`, target checks, `fwd ls`/`fwd explain`, `kube targets`/`kube fwd`, TUI Add menu with forms and a service/pod picker, tray Add submenu with dialogs, per-forward copy/open/remove, recent forwards.
-9. ⏳ **Remote apps (waypipe):** launch remote apps (plain commands, Flatpaks, JetBrains Toolbox IDEs) as local windows via waypipe (optional xpra backend for X11 machines) over the host's ControlMaster, `tether app`, launcher entries, tray/TUI, doctor checks, Nix options. Design and task breakdown: [docs/design/waypipe-apps.md](docs/design/waypipe-apps.md).
+9. ✅ **Remote apps (waypipe):** remote apps (plain commands, Flatpaks, JetBrains Toolbox IDEs) as local windows via waypipe over the host's ControlMaster, one copy per app moved between machines (and the `local` host), `tether app` (run/ls/stop/logs/import), launcher entries and taskbar icons, tray and TUI, autostart and on-failure restarts, X11 apps through xwayland-satellite, doctor checks, Nix options. Not built (optional): an xpra backend for X11 home machines (T17), wprs (T19), a prompt on unlock (T20). Design and task breakdown: [docs/design/waypipe-apps.md](docs/design/waypipe-apps.md).
 
 ## Testing
 - Unit tests: spec parsing, config validation, reconciler (with a fake SSH layer behind an interface).

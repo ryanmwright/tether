@@ -24,12 +24,14 @@ import (
 
 	"github.com/ryanmwright/tether/internal/api"
 	"github.com/ryanmwright/tether/internal/config"
+	"github.com/ryanmwright/tether/internal/desktop"
 	"github.com/ryanmwright/tether/internal/forward"
 	"github.com/ryanmwright/tether/internal/gpg"
 	"github.com/ryanmwright/tether/internal/kube"
 	"github.com/ryanmwright/tether/internal/mount"
 	"github.com/ryanmwright/tether/internal/netwatch"
 	"github.com/ryanmwright/tether/internal/openssh"
+	"github.com/ryanmwright/tether/internal/paths"
 	"github.com/ryanmwright/tether/internal/rpc"
 	"github.com/ryanmwright/tether/internal/usbip"
 )
@@ -72,7 +74,8 @@ type Daemon struct {
 	adhocUSB   map[string]map[string]wantUSB     // host -> device spec -> device
 	adhocHosts map[string]config.Host            // hosts added at runtime, not in the config
 	home       string                            // for ~ in local mount paths
-	kubectl    bool                              // kubectl is installed here: offer the built-in local host
+	kubectl    bool                              // kubectl is installed here: offer the built-in local host (also offered for profiles on it)
+	desktop    desktop.Dirs                      // where apps' .desktop entries and icons go
 	autoSeen   map[string]bool                   // "host/x", "profile/x" -> autoconnect as last applied
 	sessions   map[string]*sessionHandle
 	usb        *localUSB
@@ -128,8 +131,9 @@ func Run(ctx context.Context, opts Options) error {
 		d.mu.Unlock()
 	})
 	d.home, _ = os.UserHomeDir()
+	d.desktop = desktop.DirsIn(paths.DataHome())
 	_, noKubectl := exec.LookPath("kubectl")
-	d.kubectl = noKubectl == nil && !opts.NoLocalHost
+	d.kubectl = noKubectl == nil
 	d.recent = loadRecent(opts.RecentFile)
 	d.logs = &logRing{publish: d.publishLog}
 	d.log = slog.New(&logTee{inner: opts.Logger.Handler(), ring: d.logs})
@@ -187,6 +191,9 @@ func Run(ctx context.Context, opts Options) error {
 	srv.Handle(api.MethodKubeGC, d.handleKubeGC)
 	srv.Handle(api.MethodKubeTargets, d.handleKubeTargets)
 	srv.Handle(api.MethodFSList, d.handleFSList)
+	srv.Handle(api.MethodAppRun, d.handleAppRun)
+	srv.Handle(api.MethodAppStop, d.handleAppStop)
+	srv.Handle(api.MethodAppImport, d.handleAppImport)
 	srv.Handle(api.MethodLogs, func(_ context.Context, params json.RawMessage) (any, error) {
 		p, err := decode[api.LogsParams](orEmpty(params))
 		if err != nil {
@@ -265,6 +272,8 @@ func (d *Daemon) reload() error {
 		return err
 	}
 	d.applyConfig(cfg)
+	d.sweepEntries()
+	d.writeEntries()
 	d.mu.Unlock()
 	d.log.Info("config loaded", "hosts", len(cfg.Hosts), "profiles", len(cfg.Profiles))
 	d.notify()
@@ -331,7 +340,7 @@ func (d *Daemon) host(name string) (config.Host, bool) {
 	if h, ok := d.adhocHosts[name]; ok {
 		return h, true
 	}
-	if name == config.LocalHost && d.kubectl && d.cfg.Defaults.LocalHost {
+	if name == config.LocalHost && d.cfg.Defaults.LocalHost && !d.opts.NoLocalHost && (d.kubectl || d.profileOn(config.LocalHost)) {
 		return config.Host{Local: true}, true
 	}
 	return config.Host{}, false
@@ -355,6 +364,8 @@ func (d *Daemon) startSession(name string) {
 	ctlPath := filepath.Join(filepath.Dir(d.opts.SocketPath), "ctl", name)
 	s := newSession(name, ctlPath, d.opts.SSH, d.usb, d.log, d.notify)
 	s.keys = d.keys
+	s.runDir = filepath.Dir(d.opts.SocketPath)
+	s.desktop = d.desktop
 	s.gpgID = d.opts.GPGMachine
 	if s.gpgID == "" {
 		s.gpgID = gpg.MachineID()
@@ -375,7 +386,18 @@ func (d *Daemon) recompute() {
 		host, _ := d.host(name)
 		w := want{backoff: d.cfg.Defaults.ReconnectBackoff, checkTargets: d.cfg.Defaults.CheckTargets,
 			forwards: map[string]wantForward{}, mounts: map[string]wantMount{}, usb: map[string]wantUSB{},
-			authKeys: map[string]wantAuthKey{}}
+			authKeys: map[string]wantAuthKey{}, apps: map[string]wantApp{},
+			waypipe: d.cfg.Defaults.Waypipe, waypipeArgs: d.cfg.Defaults.WaypipeArgs, title: host.DisplayName,
+			desktopEntries: d.cfg.Defaults.DesktopEntries, entries: map[string]wantApp{}}
+		for pname, p := range d.cfg.Profiles {
+			if p.Host == name && d.cfg.Defaults.DesktopEntries {
+				for _, a := range p.Apps {
+					if wantsEntry(host.Local, a) {
+						w.entries[a.ID(pname)] = wantApp{app: a, profile: pname}
+					}
+				}
+			}
+		}
 		wanted := d.upHosts[name]
 		for _, pname := range slices.Sorted(maps.Keys(d.active)) {
 			p := d.cfg.Profiles[pname]
@@ -400,6 +422,7 @@ func (d *Daemon) recompute() {
 				wk.profiles = append(w.authKeys[key].profiles, pname)
 				w.authKeys[key] = wk
 			}
+			maps.Copy(w.apps, profileApps(pname, p))
 		}
 		for key, wu := range d.adhocUSB[name] {
 			wanted = true
@@ -422,7 +445,7 @@ func (d *Daemon) recompute() {
 		if wanted {
 			w.dest = host.Dest()
 		} else {
-			w.forwards, w.mounts, w.usb, w.authKeys = nil, nil, nil, nil
+			w.forwards, w.mounts, w.usb, w.authKeys, w.apps = nil, nil, nil, nil, nil
 		}
 		h.s.setWant(w)
 	}
@@ -1213,4 +1236,14 @@ func sdNotify(state string) error {
 	defer c.Close()
 	_, err = c.Write([]byte(state))
 	return err
+}
+
+// profileOn says whether a profile uses host name. Callers hold d.mu.
+func (d *Daemon) profileOn(name string) bool {
+	for _, p := range d.cfg.Profiles {
+		if p.Host == name {
+			return true
+		}
+	}
+	return false
 }

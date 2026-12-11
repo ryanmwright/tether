@@ -37,6 +37,16 @@ type Defaults struct {
 	// CheckTargets checks that forwards' targets answer, every 30 seconds.
 	// On by default; off for targets that log every connection.
 	CheckTargets bool `toml:"check_targets"`
+	// Waypipe is the local waypipe binary for remote apps; default "waypipe"
+	// on PATH.
+	Waypipe string `toml:"waypipe"`
+	// WaypipeArgs go to waypipe for every app, before the app's own
+	// waypipe_args. Default DefaultWaypipeArgs.
+	WaypipeArgs []string `toml:"waypipe_args"`
+	// DesktopEntries lets tether write .desktop files for apps: launcher
+	// entries and the entries that give remote windows their taskbar icons.
+	// On by default.
+	DesktopEntries bool `toml:"desktop_entries"`
 }
 
 type Host struct {
@@ -111,8 +121,8 @@ func (d *Duration) UnmarshalText(text []byte) error {
 
 func (d Duration) MarshalText() ([]byte, error) { return []byte(time.Duration(d).String()), nil }
 
-// Profile is a named bundle of forwards, gpg, mounts, USB devices and lent
-// keys on one host.
+// Profile is a named bundle of forwards, gpg, mounts, USB devices, lent
+// keys and remote apps on one host.
 type Profile struct {
 	Host        string   `toml:"host"`
 	Autoconnect bool     `toml:"autoconnect"`
@@ -124,6 +134,8 @@ type Profile struct {
 	// AuthorizedKeys are public keys the host accepts while the profile is
 	// up: lines tether adds to its ~/.ssh/authorized_keys and removes again.
 	AuthorizedKeys []AuthorizedKey `toml:"authorized_keys"`
+	// Apps can be launched on the host and shown here as local windows.
+	Apps []App `toml:"apps"`
 }
 
 // AuthorizedKey is a public key to lend a host, from exactly one of Key,
@@ -269,7 +281,7 @@ func (b Backoff) MarshalText() ([]byte, error) {
 
 func Default() *Config {
 	return &Config{
-		Defaults: Defaults{ReconnectBackoff: Backoff{Min: time.Second, Max: time.Minute}, LocalHost: true, CheckTargets: true},
+		Defaults: Defaults{ReconnectBackoff: Backoff{Min: time.Second, Max: time.Minute}, LocalHost: true, CheckTargets: true, WaypipeArgs: slices.Clone(DefaultWaypipeArgs), DesktopEntries: true},
 		Hosts:    map[string]Host{},
 		Profiles: map[string]Profile{},
 	}
@@ -371,6 +383,12 @@ func validateMount(m Mount, h Host, home string) error {
 func (c *Config) Validate() error {
 	home, _ := os.UserHomeDir()
 	var errs []error
+	if strings.HasPrefix(c.Defaults.Waypipe, "-") || strings.ContainsFunc(c.Defaults.Waypipe, unicode.IsControl) {
+		errs = append(errs, fmt.Errorf("defaults.waypipe: invalid path %q", c.Defaults.Waypipe))
+	}
+	if err := validateArgs(c.Defaults.WaypipeArgs); err != nil {
+		errs = append(errs, fmt.Errorf("defaults.waypipe_args: %w", err))
+	}
 	for _, name := range slices.Sorted(maps.Keys(c.Hosts)) {
 		if err := ValidateHost(name, c.Hosts[name]); err != nil {
 			errs = append(errs, err)
@@ -391,7 +409,7 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("profiles.%s.host: unknown host %q", name, p.Host))
 		}
 		if host.Local && (p.GPG || p.GPGSSH || len(p.USB) > 0 || len(p.AuthorizedKeys) > 0) {
-			errs = append(errs, fmt.Errorf("profiles.%s: host %q is local, so it can only have PVC mounts and Kubernetes forwards", name, p.Host))
+			errs = append(errs, fmt.Errorf("profiles.%s: host %q is local, so it can only have PVC mounts, Kubernetes forwards and apps", name, p.Host))
 		}
 		for i, f := range p.Forwards {
 			_, spec, err := forward.ParseInput(f)
@@ -417,6 +435,7 @@ func (c *Config) Validate() error {
 				errs = append(errs, fmt.Errorf("profiles.%s.authorized_keys[%d]: %w", name, i, err))
 			}
 		}
+		errs = append(errs, validateApps(name, p.Apps)...)
 	}
 	return errors.Join(errs...)
 }

@@ -30,6 +30,8 @@ type fakeClient struct {
 	calls []call
 	notes chan rpc.Notification
 	err   error
+	// confirm is app.run's question, until it's called with Confirm.
+	confirm *api.AppConfirm
 }
 
 func (f *fakeClient) Call(_ context.Context, method string, params, result any) error {
@@ -41,6 +43,11 @@ func (f *fakeClient) Call(_ context.Context, method string, params, result any) 
 			{Section: "local", Name: "ssh", Status: api.CheckOK, Detail: "OpenSSH_10"},
 			{Section: "remote", Name: "public keys", Status: api.CheckWarn, Detail: "1 of 1 missing", Fix: "gpg --export X | ssh dev gpg --import"},
 		}}
+	}
+	if p, ok := params.(api.AppRunParams); ok && f.err == nil {
+		if f.confirm != nil && !p.Confirm {
+			result.(*api.AppResult).Confirm = f.confirm
+		}
 	}
 	if method == api.MethodFSList && f.err == nil {
 		p := params.(api.FSListParams).Path
@@ -331,7 +338,7 @@ func TestAddForward(t *testing.T) {
 func TestDoctorView(t *testing.T) {
 	m, fc := newModel(t)
 	m = press(t, moveTo(t, m, "dev"), "d")
-	if got := fc.last(); got.method != api.MethodDoctor || got.params != (api.DoctorParams{Host: "dev"}) {
+	if got := fc.last(); got.method != api.MethodDoctor || got.params.(api.DoctorParams).Host != "dev" {
 		t.Errorf("call = %+v", got)
 	}
 	s := screen(m)

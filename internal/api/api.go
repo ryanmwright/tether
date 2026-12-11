@@ -3,6 +3,7 @@
 package api
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,9 @@ const (
 	MethodKubeGC        = "kube.gc"
 	MethodKubeTargets   = "kube.targets"
 	MethodFSList        = "fs.list"
+	MethodAppRun        = "app.run"
+	MethodAppStop       = "app.stop"
+	MethodAppImport     = "app.import"
 
 	// MethodSubscribe makes the daemon push EventStatus notifications, each
 	// carrying a full Status, now and whenever anything changes; and, if
@@ -42,7 +46,7 @@ const (
 // method or field that clients rely on is added or changed, so a client can
 // tell it's talking to an older daemon left running across an upgrade.
 // Daemons from before it existed report 0.
-const ProtocolVersion = 8
+const ProtocolVersion = 11
 
 // Application error codes (outside the range reserved by JSON-RPC).
 const (
@@ -118,6 +122,114 @@ type HostStatus struct {
 	// AuthorizedKeys are public keys lent to the host: in its
 	// authorized_keys while wanted.
 	AuthorizedKeys []AuthKeyStatus `json:"authorized_keys,omitempty"`
+	// Apps are the host's remote apps: those its active profiles offer, and
+	// those launched on it.
+	Apps []AppStatus `json:"apps,omitempty"`
+}
+
+// AppState is where a remote app is in its life.
+type AppState string
+
+const (
+	AppAvailable AppState = "available" // offered by an active profile, not running
+	AppStarting  AppState = "starting"
+	AppRunning   AppState = "running"
+	AppStopping  AppState = "stopping" // asked to quit; it may be asking to save
+	AppExited    AppState = "exited"
+	AppFailed    AppState = "failed"
+	AppLost      AppState = "lost"      // the connection dropped under it
+	AppElsewhere AppState = "elsewhere" // another machine took it over
+)
+
+// AppStatus is a remote app shown here through waypipe.
+type AppStatus struct {
+	// ID is "<profile>/<name>" for an app from a profile, or
+	// "<host>:<name>" for one launched ad hoc.
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Label        string     `json:"label,omitempty"`
+	Profile      string     `json:"profile,omitempty"`
+	Command      []string   `json:"command,omitempty"` // the command and args, for a command app
+	Flatpak      string     `json:"flatpak,omitempty"`
+	DesktopEntry string     `json:"desktop_entry,omitempty"`
+	State        AppState   `json:"state"`
+	Started      *time.Time `json:"started,omitempty"`
+	ExitCode     *int       `json:"exit_code,omitempty"`
+	Error        string     `json:"error,omitempty"`
+	LogPath      string     `json:"log_path,omitempty"` // the latest run's output
+}
+
+// Title names the app for people: its label, or its name.
+func (a AppStatus) Title() string {
+	if a.Label != "" {
+		return a.Label
+	}
+	return a.Name
+}
+
+// Detail is a line about the app's state: its error, its exit status, or
+// since when it runs.
+func (a AppStatus) Detail() string {
+	switch {
+	case a.Error != "":
+		return a.Error
+	case a.ExitCode != nil && *a.ExitCode != 0:
+		return fmt.Sprintf("exited with status %d", *a.ExitCode)
+	case a.State == AppRunning && a.Started != nil:
+		return "since " + a.Started.Local().Format(time.TimeOnly)
+	}
+	return ""
+}
+
+// AppRunParams asks for an app: a profile's (Profile and App), or an ad-hoc
+// Command on Host. Its profile, or its host, is brought up if it's down.
+type AppRunParams struct {
+	Profile string `json:"profile,omitempty"`
+	App     string `json:"app,omitempty"`
+
+	Host        string            `json:"host,omitempty"`
+	Command     []string          `json:"command,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	DBus        string            `json:"dbus,omitempty"` // "isolated" (default) or "session"
+	X11         bool              `json:"x11,omitempty"`  // run xwayland-satellite for it, for X11 apps
+	WaypipeArgs []string          `json:"waypipe_args,omitempty"`
+
+	// The caller's Wayland display and runtime directory, to show the app
+	// on. Empty: the daemon's own, or else the first display it finds.
+	WaylandDisplay string `json:"wayland_display,omitempty"`
+	RuntimeDir     string `json:"runtime_dir,omitempty"`
+
+	// Confirm moves a profile's app here if it's open elsewhere (its move
+	// setting is "ask"). Force kills it there if it doesn't quit in time.
+	Confirm bool `json:"confirm,omitempty"`
+	Force   bool `json:"force,omitempty"`
+}
+
+// AppConfirm is app.run's answer when the app is open elsewhere and moving
+// it here needs the user's say: nothing was started. Run it again with
+// Confirm to move it.
+type AppConfirm struct {
+	// Where is "other" (shown on another machine through tether) or
+	// "native" (open on the host itself).
+	Where   string `json:"where"`
+	Owner   string `json:"owner,omitempty"` // the machine it's on, if known
+	PIDs    []int  `json:"pids,omitempty"`  // its processes on the host
+	Message string `json:"message"`         // the question to ask
+}
+
+// AppResult is returned by app.run, once the app runs on the remote, and
+// by app.stop, once the app has been asked to quit.
+type AppResult struct {
+	ID   string `json:"id"`
+	Host string `json:"host"`
+	// Confirm, when set, means nothing started: the app is open elsewhere.
+	Confirm    *AppConfirm `json:"confirm,omitempty"`
+	Generation uint64      `json:"generation"`
+}
+
+// AppStopParams names an app to ask to quit: its AppStatus.ID.
+type AppStopParams struct {
+	ID string `json:"id"`
 }
 
 // Title names the host for people: its display name, or else its name.
@@ -293,6 +405,10 @@ type ReloadResult struct {
 
 type DoctorParams struct {
 	Host string `json:"host"`
+	// The caller's Wayland display and runtime directory, which its remote
+	// apps would show on (see AppRunParams).
+	WaylandDisplay string `json:"wayland_display,omitempty"`
+	RuntimeDir     string `json:"runtime_dir,omitempty"`
 }
 
 type CheckStatus string
@@ -526,4 +642,45 @@ type FSListParams struct {
 type FSListResult struct {
 	Path string   `json:"path"` // absolute
 	Dirs []string `json:"dirs"` // names, sorted, hidden ones included
+}
+
+// AppImportParams asks for the .desktop entries on Host, for adding their
+// apps to a profile: all those a menu would show (or, with All, every
+// launchable one), or only entry ID, worked out fully. Profile and Name
+// say where the app will go, so its icon is cached for it.
+type AppImportParams struct {
+	Host    string `json:"host"`
+	ID      string `json:"id,omitempty"`
+	All     bool   `json:"all,omitempty"`
+	Profile string `json:"profile,omitempty"`
+	Name    string `json:"name,omitempty"`
+}
+
+type AppImportResult struct {
+	Entries []AppEntry `json:"entries"` // sorted by ID
+}
+
+// AppEntry is a .desktop entry on a host, and how an app config should run
+// its app: exactly one of Command, Flatpak and DesktopEntry.
+type AppEntry struct {
+	ID        string `json:"id"`             // the desktop file ID
+	Name      string `json:"name,omitempty"` // its Name=
+	File      string `json:"file"`
+	Hidden    bool   `json:"hidden,omitempty"`    // NoDisplay, or run in a terminal
+	JetBrains bool   `json:"jetbrains,omitempty"` // a Toolbox IDE
+
+	Command      []string `json:"command,omitempty"`
+	Flatpak      string   `json:"flatpak,omitempty"`
+	DesktopEntry string   `json:"desktop_entry,omitempty"`
+
+	// For one entry (AppImportParams.ID): what the host resolves the app
+	// to, as for launching it. AppIDFrom is "desktop", "flatpak" or
+	// "binary" (a guess from the command's name); Icon is the cached icon
+	// here, or the theme icon's name. Problem is why it couldn't be
+	// resolved.
+	AppID     string   `json:"app_id,omitempty"`
+	AppIDAlts []string `json:"app_id_alts,omitempty"`
+	AppIDFrom string   `json:"app_id_from,omitempty"`
+	Icon      string   `json:"icon,omitempty"`
+	Problem   string   `json:"problem,omitempty"`
 }

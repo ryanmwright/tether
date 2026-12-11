@@ -3,6 +3,8 @@ package tray
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"image/png"
 	"os/exec"
@@ -280,6 +282,34 @@ func TestChanges(t *testing.T) {
 	cur = st(api.HostStatus{Name: "dev", State: api.StateDegraded, USB: []api.USBStatus{{Device: "1-1", State: api.StateError, Error: "device unplugged"}}})
 	if n := Changes(prev, cur); len(n) != 1 || n[0].Summary != "dev: USB device 1-1 failed" || n[0].Body != "device unplugged" {
 		t.Errorf("USB failure = %+v", n)
+	}
+
+	prev = st(api.HostStatus{Name: "dev", State: api.StateUp, Apps: []api.AppStatus{{ID: "work/kate", Name: "kate", Label: "Kate", State: api.AppRunning}}})
+	cur = st(api.HostStatus{Name: "dev", State: api.StateUp, Apps: []api.AppStatus{{ID: "work/kate", Name: "kate", Label: "Kate", State: api.AppElsewhere, Error: "moved to laptop"}}})
+	if n := Changes(prev, cur); len(n) != 1 || n[0].Summary != "Kate: moved to laptop" {
+		t.Errorf("app moved = %+v", n)
+	}
+	if n := Changes(cur, cur); len(n) != 0 {
+		t.Errorf("app still elsewhere = %+v", n)
+	}
+
+	// A running app failing; a launch failing is told to whoever launched it.
+	app := func(id string, state api.AppState) api.AppStatus {
+		_, name, _ := strings.Cut(id, "/")
+		return api.AppStatus{ID: id, Name: name, Profile: "work", State: state, Error: map[api.AppState]string{api.AppFailed: "boom"}[state]}
+	}
+	prev = st(api.HostStatus{Name: "dev", State: api.StateUp, Apps: []api.AppStatus{app("work/a", api.AppRunning), app("work/b", api.AppStarting)}})
+	cur = st(api.HostStatus{Name: "dev", State: api.StateUp, Apps: []api.AppStatus{app("work/a", api.AppFailed), app("work/b", api.AppFailed)}})
+	if n := Changes(prev, cur); len(n) != 1 || n[0].Summary != "dev: a failed" || n[0].Body != "boom" ||
+		n[0].Action == nil || !reflect.DeepEqual(n[0].Action.Params, api.AppRunParams{Profile: "work", App: "a"}) {
+		t.Errorf("app failed = %+v", n)
+	}
+
+	// Apps a dropped connection closes: one notice.
+	prev = st(api.HostStatus{Name: "dev", State: api.StateUp, Apps: []api.AppStatus{app("work/a", api.AppRunning), app("work/b", api.AppRunning), app("work/c", api.AppAvailable)}})
+	cur = st(api.HostStatus{Name: "dev", State: api.StateError, Apps: []api.AppStatus{app("work/a", api.AppLost), app("work/b", api.AppLost), app("work/c", api.AppAvailable)}})
+	if n := Changes(prev, cur); len(n) != 1 || n[0].Summary != "dev: connection lost, a, b closed" {
+		t.Errorf("apps lost = %+v", n)
 	}
 }
 
@@ -690,5 +720,119 @@ func TestGPGStandbyMenu(t *testing.T) {
 	tr.claimed["dev"] = time.Now()
 	if !tr.justClaimed(back) || tr.justClaimed(n[0]) {
 		t.Error("claim from the tray not suppressed, or the takeover notice was")
+	}
+}
+
+// TestNotifierAsk: Ask's answer is yes only for its button; dismissing it,
+// or running out of time, is no.
+func TestNotifierAsk(t *testing.T) {
+	privateBus(t)
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fake := &fakeNotifications{}
+	conn.Export(fake, "/org/freedesktop/Notifications", "org.freedesktop.Notifications")
+	if reply, err := conn.RequestName("org.freedesktop.Notifications", dbus.NameFlagDoNotQueue); err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("claiming the notification service: %v %v", reply, err)
+	}
+	n, err := NewNotifier(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	ask := func(key string, answer func(id uint32)) (bool, error) {
+		type result struct {
+			ok  bool
+			err error
+		}
+		done := make(chan result, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		fake.mu.Lock()
+		before := len(fake.calls)
+		fake.mu.Unlock()
+		go func() {
+			ok, err := n.Ask(ctx, Notice{Key: key, Summary: "Kate is open on office", Button: "Move it here"})
+			done <- result{ok, err}
+		}()
+		for {
+			fake.mu.Lock()
+			shown := len(fake.calls) > before
+			fake.mu.Unlock()
+			if shown {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond) // let Ask take the ID
+		if answer != nil {
+			fake.mu.Lock()
+			answer(uint32(len(fake.calls)))
+			fake.mu.Unlock()
+		}
+		r := <-done
+		return r.ok, r.err
+	}
+	emit := func(member string, body ...any) {
+		if err := conn.Emit("/org/freedesktop/Notifications", "org.freedesktop.Notifications."+member, body...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if ok, err := ask("a", func(id uint32) { emit("ActionInvoked", id, notificationAction) }); !ok || err != nil {
+		t.Errorf("clicking the button: %v, %v", ok, err)
+	}
+	if !slices.Equal(fake.calls[0].actions, []string{notificationAction, "Move it here"}) {
+		t.Errorf("actions %q", fake.calls[0].actions)
+	}
+	if ok, err := ask("b", func(id uint32) { emit("ActionInvoked", id, "default") }); ok || err != nil {
+		t.Errorf("clicking the notice itself: %v, %v", ok, err)
+	}
+	if ok, err := ask("c", func(id uint32) { emit("NotificationClosed", id, uint32(2)) }); ok || err != nil {
+		t.Errorf("dismissing it: %v, %v", ok, err)
+	}
+	if ok, err := ask("d", nil); ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("no answer: %v, %v", ok, err)
+	}
+}
+
+func TestBuildApps(t *testing.T) {
+	exit := 1
+	st := api.Status{Hosts: []api.HostStatus{
+		{Name: "dev", State: api.StateUp, Apps: []api.AppStatus{
+			{ID: "work/kate", Name: "kate", Label: "Kate", Profile: "work", State: api.AppRunning},
+			{ID: "work/meld", Name: "meld", Profile: "work", State: api.AppAvailable},
+			{ID: "work/crash", Name: "crash", Profile: "work", State: api.AppFailed, ExitCode: &exit},
+			{ID: "work/notes", Name: "notes", Profile: "work", State: api.AppStopping},
+			{ID: "dev:htop", Name: "htop", State: api.AppExited},
+		}},
+		{Name: "lab", State: api.StateUp},
+	}}
+	items := Build(st)
+
+	if find(items, "host:lab:apps") != nil {
+		t.Error("Apps submenu on a host without apps")
+	}
+	if it := find(items, "host:dev:apps:work/kate"); it == nil || !strings.HasPrefix(it.Title, "● Kate") || it.Action != nil {
+		t.Errorf("running app = %+v", it)
+	}
+	if it := find(items, "host:dev:apps:work/kate:stop"); it == nil || it.Action.Method != api.MethodAppStop || it.Action.Params != (api.AppStopParams{ID: "work/kate"}) {
+		t.Errorf("quit = %+v", it)
+	}
+	want := Action{Local: localAppRun, Params: api.AppRunParams{Profile: "work", App: "meld"}, Done: "run meld"}
+	if it := find(items, "host:dev:apps:work/meld"); it == nil || it.Title != "○ meld" || !it.Enabled || it.Action == nil || !reflect.DeepEqual(*it.Action, want) {
+		t.Errorf("available app = %+v", it)
+	}
+	if it := find(items, "host:dev:apps:work/crash"); it == nil || it.Title != "✕ crash — exited with status 1" || it.Action == nil {
+		t.Errorf("failed app = %+v", it)
+	}
+	if it := find(items, "host:dev:apps:work/notes"); it == nil || it.Enabled || it.Action != nil || !strings.Contains(it.Title, "quitting") {
+		t.Errorf("stopping app = %+v", it)
+	}
+	if it := find(items, "host:dev:apps:dev:htop"); it == nil || it.Enabled || it.Action != nil {
+		t.Errorf("exited ad-hoc app = %+v", it)
 	}
 }

@@ -42,3 +42,13 @@ func StateDir() string {
 func SocketPath() string {
 	return filepath.Join(RuntimeDir(), app+".sock")
 }
+
+// DataHome is $XDG_DATA_HOME, by default ~/.local/share: where .desktop
+// entries go, and tether's icon cache.
+func DataHome() string {
+	if dir := os.Getenv("XDG_DATA_HOME"); dir != "" {
+		return dir
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "share")
+}

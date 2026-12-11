@@ -29,7 +29,7 @@ type Action struct {
 	Method string // api method; empty for Local
 	Params any
 	Done   string // said in a notification if the call fails ("connect devbox")
-	Local  string // localOpenTUI, localConnectPrompt, localAdd, localCopy, localOpenURL, localQuit, localStartDaemon
+	Local  string // localOpenTUI, localConnectPrompt, localAdd, localCopy, localOpenURL, localQuit, localStartDaemon, localAppRun
 	Host   string // the host a local action is for
 	Arg    string // what to add (localAdd), the text to copy, the URL to open; TUI flag for localOpenTUI
 }
@@ -42,6 +42,7 @@ const (
 	localOpenURL       = "open-url" // open Arg in the browser
 	localQuit          = "quit"
 	localStartDaemon   = "start-daemon"
+	localAppRun        = "app-run" // run Params (api.AppRunParams) on this display, asking before a move
 )
 
 func separator(id string) Item { return Item{ID: id, Separator: true} }
@@ -277,6 +278,10 @@ func hostItem(h api.HostStatus, usb []api.USBDevice) Item {
 			title += " — " + d
 		}
 		children = append(children, label(id+":key:"+k.Name(), title))
+	}
+
+	if len(h.Apps) > 0 {
+		children = append(children, appsItem(id, h))
 	}
 
 	children = append(children, separator(id+":sep-actions"), addItem(id, h, usb))
@@ -537,4 +542,41 @@ func DisconnectedMenu() []Item {
 		action("start-daemon", "Start daemon", &Action{Local: localStartDaemon}),
 		action("quit", "Quit tray", &Action{Local: localQuit}),
 	}
+}
+
+var appMark = map[api.AppState]string{
+	api.AppAvailable: "○", api.AppExited: "○", api.AppStarting: "◌", api.AppStopping: "◌",
+	api.AppRunning: "●", api.AppFailed: "✕", api.AppLost: "✕", api.AppElsewhere: "◑",
+}
+
+// appsItem is h's Apps submenu: a profile's app that isn't running starts
+// with a click; a running one has Quit.
+func appsItem(id string, h api.HostStatus) Item {
+	apps := Item{ID: id + ":apps", Title: "Apps", Enabled: true}
+	for _, a := range h.Apps {
+		title := appMark[a.State] + " " + a.Title()
+		if d := a.Detail(); d != "" {
+			title += " — " + d
+		}
+		it := label(apps.ID+":"+a.ID, title)
+		switch a.State {
+		case api.AppRunning, api.AppStarting:
+			it.Enabled = true
+			it.Children = []Item{action(it.ID+":stop", "Quit", &Action{Method: api.MethodAppStop, Params: api.AppStopParams{ID: a.ID}, Done: "quit " + a.Title()})}
+		case api.AppStopping:
+			it.Title = appMark[a.State] + " " + a.Title() + " — quitting (it may be asking to save)"
+		default:
+			if a.Profile != "" { // ad-hoc apps can't be run again from here
+				it.Enabled = true
+				it.Action = appRunAction(a)
+			}
+		}
+		apps.Children = append(apps.Children, it)
+	}
+	return apps
+}
+
+// appRunAction runs a profile's app.
+func appRunAction(a api.AppStatus) *Action {
+	return &Action{Local: localAppRun, Params: api.AppRunParams{Profile: a.Profile, App: a.Name}, Done: "run " + a.Title()}
 }

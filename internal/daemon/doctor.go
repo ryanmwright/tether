@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"os/exec"
@@ -41,7 +42,20 @@ type doctor struct {
 	usbHelper      func(context.Context) (int, error)
 	authKeys       []config.AuthorizedKey // keys lent to the host, File absolute
 	ssh            openssh.Options        // for reading lent keys from other machines
+	apps           []doctorApp            // the profiles' apps on the host
+	adhocApps      []config.App           // apps launched by hand on the host, still around
+	waypipe        string                 // the local waypipe binary (defaults.waypipe)
+	display        string                 // the caller's WAYLAND_DISPLAY and XDG_RUNTIME_DIR
+	runtimeDir     string
+	clientSocket   string // where a test waypipe client listens
+	localWaypipe   string // the local waypipe's --version line
+	log            *slog.Logger
 	checks         []api.Check
+}
+
+type doctorApp struct {
+	id  string
+	app config.App
 }
 
 func (dr *doctor) add(section, name string, status api.CheckStatus, detail, fix string) {
@@ -102,6 +116,24 @@ func (d *Daemon) handleDoctor(ctx context.Context, params json.RawMessage) (any,
 		}
 		for _, pname := range slices.Sorted(maps.Keys(d.cfg.Profiles)) {
 			if prof := d.cfg.Profiles[pname]; prof.Host == p.Host {
+				for _, a := range prof.Apps {
+					dr.apps = append(dr.apps, doctorApp{id: a.ID(pname), app: a})
+				}
+			}
+		}
+		s.mu.Lock()
+		for _, id := range slices.Sorted(maps.Keys(s.apps)) {
+			if st := s.apps[id]; st.adhoc() {
+				dr.adhocApps = append(dr.adhocApps, st.app)
+			}
+		}
+		s.mu.Unlock()
+		dr.waypipe = d.cfg.Defaults.Waypipe
+		dr.display, dr.runtimeDir = p.WaylandDisplay, p.RuntimeDir
+		dr.clientSocket = filepath.Join(filepath.Dir(d.opts.SocketPath), "doctor", p.Host+".wp")
+		dr.log = d.log.With("host", p.Host, "doctor", true)
+		for _, pname := range slices.Sorted(maps.Keys(d.cfg.Profiles)) {
+			if prof := d.cfg.Profiles[pname]; prof.Host == p.Host {
 				keys := profileAuthKeys(prof, d.home)
 				for _, id := range slices.Sorted(maps.Keys(keys)) {
 					dr.authKeys = append(dr.authKeys, keys[id].src)
@@ -118,7 +150,9 @@ func (d *Daemon) handleDoctor(ctx context.Context, params json.RawMessage) (any,
 	defer cancel()
 	if dr.local {
 		dr.checkLocalMounts()
-		dr.checkKube(ctx, openssh.StartLocal(d.log))
+		lm := openssh.StartLocal(d.log)
+		dr.checkKube(ctx, lm)
+		dr.checkApps(ctx, lm)
 		return api.DoctorResult{Host: p.Host, Checks: dr.checks}, nil
 	}
 	dr.checkLocal(ctx)
@@ -139,6 +173,7 @@ func (d *Daemon) handleDoctor(ctx context.Context, params json.RawMessage) (any,
 		dr.add("connection", "connect", api.CheckOK, "connected to "+dr.dest, "")
 	}
 	dr.checkRemote(ctx, m)
+	dr.checkApps(ctx, m)
 	return api.DoctorResult{Host: p.Host, Checks: dr.checks}, nil
 }
 
@@ -165,6 +200,7 @@ func (dr *doctor) checkLocal(ctx context.Context) {
 
 	dr.checkLocalMounts()
 	dr.checkLocalUSB(ctx)
+	dr.checkLocalApps(ctx)
 	if !dr.useGPG {
 		dr.add("local", "gpg-agent", api.CheckSkip, "no profile on "+dr.host+" forwards gpg", "")
 		return
@@ -211,6 +247,7 @@ func (dr *doctor) checkRemote(ctx context.Context, m *openssh.Master) {
 	dr.checkRemoteUSB(ctx, m)
 	dr.checkRemoteGPG(ctx, m)
 	dr.checkAuthKeys(ctx, m)
+	dr.checkRemoteApps(ctx, m)
 }
 
 // checkAuthKeys checks that each lent key can be read, and that the remote
