@@ -1289,11 +1289,84 @@ These replace the design above where they disagree.
 - **Login profile:** the script sources `/etc/profile` and `~/.profile`,
   skipping a file that `sh -n` rejects (a bash-only `~/.profile` would
   otherwise end the script), then puts the session's own `PATH` first.
-- **Still for T0:** whether Qt and KDE apps survive losing their display
-  long enough to save. Qt exits as soon as the compositor connection
-  breaks unless `QT_WAYLAND_RECONNECT=1` is set, so the clean quit on a
-  *dropped* connection (as opposed to `tether app stop`) may not help Qt
-  apps at all.
+
+## T0 results (partial, 2026-12-11)
+
+Run in a NixOS VM with Plasma 6 (Kate 26.04, Qt 6.11, waypipe 0.11).
+User `kraal` played home, with a live Plasma Wayland session. User
+`laptop` (lingering, its own systemd session bus, no desktop) played the
+laptop, reached over SSH on localhost. tether's real launch script ran
+over a ControlMaster with a `-R` socket forward, as the daemon will run
+it. Not covered: Flatpak (not installed in the VM), JetBrains (needs an
+account), the lid switch (needs hardware), `dbus = "filtered"`, and wprs.
+
+- **The basic flow works.** ControlMaster, then `-O forward -R` of the
+  socket, then the launch script: Kate's window shows at home as
+  `[laptop] … — Kate`, input works both ways, and the registry entry is
+  written and removed.
+- **The stale socket must be removed before forwarding again.** After a
+  dropped connection the old remote socket stays, and `-O forward -R`
+  fails ("remote port forwarding failed for listen path").
+  `StreamLocalBindUnlink` only covers this when it's set in the remote's
+  *sshd* config. `SocketScript` removing it first is required, not
+  optional.
+- **Some apps daemonize, which breaks process tracking.** Kate (and
+  KWrite) call `daemon()`: the launched process exits 0 at once, and a
+  child that has called `setsid()` carries on. So:
+  - the launch script reports `app_exit=0` straight away;
+  - the end-of-run group kill misses the app (it left the group), or
+    kills it before it maps a window;
+  - `dbus-run-session` exits with its direct child and takes the
+    private bus away from the app;
+  - waypipe's main process exits too, while a `server-conn` child keeps
+    the window alive. The window ends up outside anything tether
+    tracks.
+
+  `kate -b` stops Kate daemonizing. Apps that detach need either
+  per-app knowledge (Kate/KWrite: add `-b`, e.g. from `app import`), or
+  tracking by something that follows detached children, such as a
+  `systemd-run --user --scope` unit (cgroup) per app. **Decision
+  needed before T5.**
+- **Under `dbus = "session"` a hand-off can be silent.** With a Kate
+  already on the laptop's session bus, `kate -b file` hands the file to
+  it (drawn on the laptop's screen) and then *blocks* until it's closed,
+  so tether sees a running app with no window. The 3-second hand-off
+  check can't catch this. Under `isolated` there's no hand-off.
+- **Portals start on the private bus.** Under `isolated`,
+  `xdg-desktop-portal` is D-Bus-activated by the private bus, not via
+  systemd, so it gets waypipe's display. Kate's File › Open came up at
+  home (Qt's own dialog: the remote session has no KDE platform theme).
+  `portal = "auto"` works for this case.
+- **A clean quit can prompt.** `qdbus org.kde.kate /MainApplication quit`
+  makes Kate ask "save or discard?" for modified documents, at home. If
+  nobody answers within `quit_timeout`, waypipe is stopped and the
+  edits are lost. An explicit `tether app stop` should therefore wait
+  for the app as long as it takes, like closing its window, and use the
+  timeout only when the connection is gone.
+- **A dropped connection loses unsaved work in Qt apps.** Kate aborted
+  (KCrash) within 2s of the connection dying, and its swap file for the
+  modified document was empty, so nothing was recoverable. The
+  "clean quit on EOF saves state" idea doesn't hold for Qt apps on
+  plain waypipe.
+- **`QT_WAYLAND_RECONNECT=1` doesn't help on plain waypipe.** Kate tries
+  to reconnect at once. waypipe's display socket accepts, but its new
+  `server-conn` can't reach the forward while the link is down, so the
+  connection breaks again and Kate crashes. Surviving a drop would need
+  something on the remote to hold the app's Wayland connection open and
+  re-link it later. That's what waypipe's removed reconnect feature did,
+  and it belongs with T17/T19 or the follow-ups.
+- **No orphans after a drop.** Within 2s of killing the ControlMaster,
+  the launch script, waypipe, the app and the registry entry were all
+  gone on the remote (for an app that doesn't daemonize).
+- **The sleep inhibitor needs setup on the remote.** Run from an SSH
+  session, `systemd-inhibit --what=sleep:idle` is refused by polkit
+  ("requires interactive authentication"), because only the active seat
+  session is allowed by default. PowerDevil (Plasma 6) doesn't implement
+  `org.freedesktop.PowerManagement.Inhibit` ("no slot matched"). Plan: a
+  polkit rule allowing `org.freedesktop.login1.inhibit-block-sleep` and
+  `inhibit-block-idle` for the user, shipped by the NixOS module and
+  checked by doctor. Whether that also covers the lid switch under
+  PowerDevil still needs real hardware.
 
 ## Open questions and risks (check first in Phase 1)
 
