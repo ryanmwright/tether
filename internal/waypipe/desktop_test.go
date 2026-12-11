@@ -72,7 +72,7 @@ func TestParseDesktopEntry(t *testing.T) {
 			got := ParseDesktopEntry(f.content)
 			if got.Name != f.want.Name || got.Icon != f.want.Icon || got.StartupWMClass != f.want.StartupWMClass ||
 				!slices.Equal(got.Exec, f.want.Exec) {
-				t.Errorf("got  %+q\nwant %+q", got, f.want)
+				t.Errorf("got  %+v\nwant %+v", got, f.want)
 			}
 		})
 	}

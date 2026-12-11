@@ -193,6 +193,7 @@ func Run(ctx context.Context, opts Options) error {
 	srv.Handle(api.MethodFSList, d.handleFSList)
 	srv.Handle(api.MethodAppRun, d.handleAppRun)
 	srv.Handle(api.MethodAppStop, d.handleAppStop)
+	srv.Handle(api.MethodAppImport, d.handleAppImport)
 	srv.Handle(api.MethodLogs, func(_ context.Context, params json.RawMessage) (any, error) {
 		p, err := decode[api.LogsParams](orEmpty(params))
 		if err != nil {

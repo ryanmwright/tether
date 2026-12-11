@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T6, T8, T16 and T18 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T6, T8, T13, T16 and T18 are done (the minimum useful slice), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1605,6 +1605,58 @@ also makes Kate's D-Bus quit work without `app_id`.
   icon. This is part of T7.
 
 Not checked: a Flatpak and DataGrip (neither is in the VM).
+
+## Findings from implementation (T13, 2026-12-11)
+
+`tether app import HOST [ENTRY]`, through a new `app.import` RPC
+(`ProtocolVersion` 11). Checked in the Plasma VM against the `laptop`
+user: the list showed its 24 menu entries, and Kate, KCalc, gedit and the
+NixOS manual imported as `command` apps with the right app_ids. The gedit
+written with `--write` ran and used the icon cached at import. A Flatpak
+and DataGrip weren't tried (neither is in the VM). Unit tests cover both
+with fixture entries.
+
+- **Listing** goes through the directories the launch script uses, in the
+  same order: the data home, `XDG_DATA_DIRS`, then the Flatpak exports.
+  Only the first file for each ID counts, and `Hidden=true` deletes the
+  entry. Only top-level `*.desktop` files count, because `find_desktop`
+  doesn't look in subdirectories (`kde4/foo.desktop`). By default the list
+  shows what a menu would: `Type=Application`, not `NoDisplay`, not
+  `Terminal`. `--all` adds the rest, marked `(hidden)`. A small awk
+  script dumps the keys tether reads, and Go parses them with the same
+  `ParseDesktopEntry` used elsewhere, so all the rules are in Go.
+- **Choosing the kind**: `flatpak` when the entry has `X-Flatpak=` or its
+  `Exec` is `flatpak run … <id>`. `desktop_entry` for Toolbox IDEs (a
+  `jetbrains-*` ID, or `Exec` under `/JetBrains/Toolbox/`). Otherwise
+  `command`, taken from `Exec` without field codes. A `/nix/store/…`
+  program is written by its name, since the path changes with each
+  update. With an ENTRY, the daemon runs the launch script's resolve mode
+  on the result, exactly as a launch would. If a `command` isn't found
+  there (exit 4), it switches to `desktop_entry`.
+- **The snippet doesn't set `app_id`.** Since T16, a configured `app_id`
+  is used alone, which would drop the alias entries GTK 3 apps need
+  (gedit's window is `gedit`, not `org.gnome.gedit`). So the snippet only
+  notes the detected app_id and aliases in a comment. A guess from the
+  program's name gets a comment on how to find the real one. Toolbox IDEs
+  get a comment about `WLToolkit`.
+- **Name and profile.** The name comes from the ID: the last part of a
+  reverse-DNS ID, the product of a Toolbox ID with its hash removed
+  (`jetbrains-datagrip-a1b2` → `datagrip`), otherwise the ID, reduced to
+  `[a-z0-9-]`. `--name` overrides it, and a name the profile already
+  has is refused. The profile is `--profile`, or the only profile on
+  HOST. If there's none, a new profile named after HOST is written with
+  the app.
+- **`--write` appends** to the config file and leaves everything else as
+  it was, comments included. It first checks that the whole file still
+  parses, and if not, leaves it unchanged. It writes through a symlink to
+  the target. When the config comes from home-manager (a Nix store path),
+  it says to add the app to `programs.tether.settings` instead, and prints
+  the snippet. Then it reloads the daemon.
+- **The icon is cached at import** under the app's profile and name, so
+  the first launch doesn't fetch it again. It's cached even without
+  `--write`. A copy for an app that's never added stays until the icons
+  are cleared; nothing sweeps the icon cache yet. Apps on a `local` host
+  get no icon, since they don't need entries.
 
 ## T0 results (partial, 2026-12-11)
 

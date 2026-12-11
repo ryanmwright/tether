@@ -11,6 +11,10 @@ type DesktopEntry struct {
 	Exec           []string // the command, field codes removed
 	Icon           string
 	StartupWMClass string
+
+	Type                        string
+	NoDisplay, Hidden, Terminal bool
+	Flatpak                     string // X-Flatpak: the app ID of a Flatpak's exported entry
 }
 
 // ParseDesktopEntry reads a .desktop file, as desktop.awk does on the remote.
@@ -47,6 +51,16 @@ func ParseDesktopEntry(content string) DesktopEntry {
 			e.Icon = v
 		case "StartupWMClass":
 			e.StartupWMClass = v
+		case "Type":
+			e.Type = v
+		case "NoDisplay":
+			e.NoDisplay = v == "true"
+		case "Hidden":
+			e.Hidden = v == "true"
+		case "Terminal":
+			e.Terminal = v == "true"
+		case "X-Flatpak":
+			e.Flatpak = v
 		}
 	}
 	return e

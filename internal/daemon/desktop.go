@@ -64,20 +64,9 @@ func (s *session) prepareEntry(ctx context.Context, m *openssh.Master, w want, l
 
 	icon := l.app.Icon
 	if icon == "" {
-		icon = out.IconName
-		if out.IconB64 != "" {
-			if data, err := base64.StdEncoding.DecodeString(out.IconB64); err != nil {
-				s.log.Warn("bad icon data from the remote", "app", l.id, "err", err)
-			} else if _, err := s.desktop.StoreIcon(s.name, cacheKey, data, out.IconStamp); err != nil {
-				s.log.Warn("caching the app's icon", "app", l.id, "err", err)
-			}
-		}
-		// The local theme's icon of the same name, if there is one: it
-		// matches the rest of this desktop. Otherwise the remote's.
-		if filepath.IsAbs(icon) || !desktop.ThemeHas(desktop.IconDirs(), icon) {
-			if path, _ := s.desktop.CachedIcon(s.name, cacheKey); path != "" {
-				icon = path
-			}
+		var err error
+		if icon, err = cacheIcon(s.desktop, s.name, cacheKey, out); err != nil {
+			s.log.Warn("caching the app's icon", "app", l.id, "err", err)
 		}
 	}
 
@@ -107,6 +96,28 @@ func (s *session) prepareEntry(ctx context.Context, m *openssh.Master, w want, l
 		}
 	}
 	return out.Key
+}
+
+// cacheIcon stores the icon a resolve run sent (if it sent one, because the
+// cached copy for key on host was out of date), and returns the icon an
+// entry should name: the local theme's icon of the same name, if there is
+// one, as it matches the rest of this desktop; otherwise the cached copy of
+// the remote's; failing both, the remote's icon name.
+func cacheIcon(dirs desktop.Dirs, host, key string, out waypipe.Output) (string, error) {
+	var err error
+	if out.IconB64 != "" {
+		var data []byte
+		if data, err = base64.StdEncoding.DecodeString(out.IconB64); err == nil {
+			_, err = dirs.StoreIcon(host, key, data, out.IconStamp)
+		}
+	}
+	icon := out.IconName
+	if filepath.IsAbs(icon) || !desktop.ThemeHas(desktop.IconDirs(), icon) {
+		if path, _ := dirs.CachedIcon(host, key); path != "" {
+			icon = path
+		}
+	}
+	return icon, err
 }
 
 // dropAdhocEntry removes the entry of an ad-hoc app once it has ended.

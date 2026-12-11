@@ -32,6 +32,7 @@ const (
 	MethodFSList        = "fs.list"
 	MethodAppRun        = "app.run"
 	MethodAppStop       = "app.stop"
+	MethodAppImport     = "app.import"
 
 	// MethodSubscribe makes the daemon push EventStatus notifications, each
 	// carrying a full Status, now and whenever anything changes; and, if
@@ -45,7 +46,7 @@ const (
 // method or field that clients rely on is added or changed, so a client can
 // tell it's talking to an older daemon left running across an upgrade.
 // Daemons from before it existed report 0.
-const ProtocolVersion = 10
+const ProtocolVersion = 11
 
 // Application error codes (outside the range reserved by JSON-RPC).
 const (
@@ -636,4 +637,45 @@ type FSListParams struct {
 type FSListResult struct {
 	Path string   `json:"path"` // absolute
 	Dirs []string `json:"dirs"` // names, sorted, hidden ones included
+}
+
+// AppImportParams asks for the .desktop entries on Host, for adding their
+// apps to a profile: all those a menu would show (or, with All, every
+// launchable one), or only entry ID, worked out fully. Profile and Name
+// say where the app will go, so its icon is cached for it.
+type AppImportParams struct {
+	Host    string `json:"host"`
+	ID      string `json:"id,omitempty"`
+	All     bool   `json:"all,omitempty"`
+	Profile string `json:"profile,omitempty"`
+	Name    string `json:"name,omitempty"`
+}
+
+type AppImportResult struct {
+	Entries []AppEntry `json:"entries"` // sorted by ID
+}
+
+// AppEntry is a .desktop entry on a host, and how an app config should run
+// its app: exactly one of Command, Flatpak and DesktopEntry.
+type AppEntry struct {
+	ID        string `json:"id"`             // the desktop file ID
+	Name      string `json:"name,omitempty"` // its Name=
+	File      string `json:"file"`
+	Hidden    bool   `json:"hidden,omitempty"`    // NoDisplay, or run in a terminal
+	JetBrains bool   `json:"jetbrains,omitempty"` // a Toolbox IDE
+
+	Command      []string `json:"command,omitempty"`
+	Flatpak      string   `json:"flatpak,omitempty"`
+	DesktopEntry string   `json:"desktop_entry,omitempty"`
+
+	// For one entry (AppImportParams.ID): what the host resolves the app
+	// to, as for launching it. AppIDFrom is "desktop", "flatpak" or
+	// "binary" (a guess from the command's name); Icon is the cached icon
+	// here, or the theme icon's name. Problem is why it couldn't be
+	// resolved.
+	AppID     string   `json:"app_id,omitempty"`
+	AppIDAlts []string `json:"app_id_alts,omitempty"`
+	AppIDFrom string   `json:"app_id_from,omitempty"`
+	Icon      string   `json:"icon,omitempty"`
+	Problem   string   `json:"problem,omitempty"`
 }

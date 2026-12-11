@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -190,5 +191,75 @@ command = ["no-such-app"]
 	}
 	if c := got["work/missing"]; c.Status != api.CheckFail || !strings.Contains(c.Detail, "no-such-app not found") || c.Fix == "" {
 		t.Errorf("missing = %+v", c)
+	}
+}
+
+// TestAppImport: the remote's entries, listed and then worked out one at a
+// time as a profile's app would be, its icon cached for the app it becomes.
+func TestAppImport(t *testing.T) {
+	h := startWithApps(t, "")
+	h.remoteFile(t, "sys/applications/org.example.Fake.desktop",
+		"[Desktop Entry]\nType=Application\nName=Fake\nExec="+waypipetest.AppName+" %U\nIcon=org.example.Fake\n")
+	h.remoteFile(t, "sys/icons/hicolor/scalable/apps/org.example.Fake.svg", "<svg>fake</svg>")
+	h.remoteFile(t, "sys/applications/org.example.Pak.desktop",
+		"[Desktop Entry]\nType=Application\nName=Pak\nExec=flatpak run org.example.Pak\nX-Flatpak=org.example.Pak\n")
+	h.remoteFile(t, "data/applications/jetbrains-datagrip-a1b2.desktop",
+		"[Desktop Entry]\nType=Application\nName=DataGrip\nExec=\"/opt/JetBrains/Toolbox/apps/datagrip/bin/datagrip.sh\" %u\nStartupWMClass=jetbrains-datagrip\n")
+	h.remoteFile(t, "sys/applications/nixed.desktop",
+		"[Desktop Entry]\nType=Application\nName=Nixed\nExec=/nix/store/abc-nixed/bin/tether-test-nixed\n")
+	h.remoteFile(t, "sys/applications/helper.desktop",
+		"[Desktop Entry]\nType=Application\nName=Helper\nExec=helper\nNoDisplay=true\n")
+
+	var res api.AppImportResult
+	h.call(t, api.MethodAppImport, api.AppImportParams{Host: "dev"}, &res)
+	got := map[string]api.AppEntry{}
+	for _, e := range res.Entries {
+		got[e.ID] = e
+	}
+	if _, ok := got["helper"]; ok {
+		t.Error("a NoDisplay entry is listed without All")
+	}
+	if e := got["org.example.Fake"]; e.Name != "Fake" || !slices.Equal(e.Command, []string{waypipetest.AppName}) {
+		t.Errorf("fake: %+v", e)
+	}
+	if e := got["org.example.Pak"]; e.Flatpak != "org.example.Pak" || e.Command != nil {
+		t.Errorf("flatpak: %+v", e)
+	}
+	if e := got["jetbrains-datagrip-a1b2"]; !e.JetBrains || e.DesktopEntry != "jetbrains-datagrip-a1b2" {
+		t.Errorf("toolbox: %+v", e)
+	}
+	h.call(t, api.MethodAppImport, api.AppImportParams{Host: "dev", All: true}, &res)
+	if !slices.ContainsFunc(res.Entries, func(e api.AppEntry) bool { return e.ID == "helper" && e.Hidden }) {
+		t.Errorf("All doesn't list the hidden entry: %+v", res.Entries)
+	}
+
+	one := func(id string) api.AppEntry {
+		t.Helper()
+		var res api.AppImportResult
+		h.call(t, api.MethodAppImport, api.AppImportParams{Host: "dev", ID: id, Profile: "work", Name: "x"}, &res)
+		if len(res.Entries) != 1 {
+			t.Fatalf("%s: %+v", id, res.Entries)
+		}
+		return res.Entries[0]
+	}
+	e := one("org.example.Fake")
+	cached := filepath.Join(h.data, "tether", "icons", "dev", "work_x.svg")
+	if e.AppID != "org.example.Fake" || e.AppIDFrom != "desktop" || e.Icon != cached || e.Problem != "" {
+		t.Errorf("fake: %+v", e)
+	}
+	if b, _ := os.ReadFile(cached); string(b) != "<svg>fake</svg>" {
+		t.Errorf("cached icon = %q", b)
+	}
+	if e := one("jetbrains-datagrip-a1b2"); e.AppID != "jetbrains-datagrip" || e.DesktopEntry == "" {
+		t.Errorf("toolbox: %+v", e)
+	}
+	// Its command isn't on the remote's PATH: run it through its entry.
+	if e := one("nixed"); e.Command != nil || e.DesktopEntry != "nixed" || e.Problem != "" {
+		t.Errorf("nix store command: %+v", e)
+	}
+
+	err := h.c.Call(context.Background(), api.MethodAppImport, api.AppImportParams{Host: "dev", ID: "nope"}, &res)
+	if err == nil || !strings.Contains(err.Error(), "no app nope.desktop") {
+		t.Errorf("missing entry: %v", err)
 	}
 }

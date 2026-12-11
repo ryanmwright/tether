@@ -27,7 +27,7 @@ func newAppCmd(g *globalFlags) *cobra.Command {
 			"quit, so it can offer to save first. Profiles list their apps in the config\n" +
 			"([[profiles.NAME.apps]]). Needs waypipe here and on the host.",
 	}
-	cmd.AddCommand(newAppRunCmd(g), newAppLsCmd(g), newAppStopCmd(g), newAppLogsCmd(g))
+	cmd.AddCommand(newAppRunCmd(g), newAppLsCmd(g), newAppStopCmd(g), newAppLogsCmd(g), newAppImportCmd(g))
 	return cmd
 }
 
