@@ -43,11 +43,12 @@ const (
 	modeInput       // typing a forward spec
 	modeDoctor
 	modeHelp
-	modePVC  // picking a claim to mount
-	modeAdd  // the Add menu
-	modeForm // a form from the Add menu
-	modeKube // picking a Kubernetes service or pod to forward
-	modeUSB  // picking a USB device to share
+	modePVC     // picking a claim to mount
+	modeAdd     // the Add menu
+	modeForm    // a form from the Add menu
+	modeKube    // picking a Kubernetes service or pod to forward
+	modeUSB     // picking a USB device to share
+	modeConfirm // asking whether to move an app here
 )
 
 type rowKind int
@@ -58,6 +59,7 @@ const (
 	rowMount
 	rowUSB // a device shared with a host
 	rowKey // a public key lent to a host
+	rowApp // a remote app shown here
 	rowProfile
 	rowUSBDevice // a device plugged in here
 )
@@ -67,7 +69,7 @@ const (
 type row struct {
 	kind rowKind
 	host string
-	name string // forward spec, mount key, USB device, lent key, profile name or bus ID
+	name string // forward spec, mount key, USB device, lent key, app ID, profile name or bus ID
 }
 
 type Model struct {
@@ -99,6 +101,8 @@ type Model struct {
 	form form
 	kube kubePicker
 	usb  usbPicker
+
+	confirm appConfirm
 
 	flash    string
 	flashErr bool
@@ -198,6 +202,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.gotKube(msg), nil
 	case dirListMsg:
 		return m.gotDirs(msg), nil
+	case appRunMsg:
+		return m.gotAppRun(msg), nil
 	case statusMsg:
 		m.setStatus(api.Status(msg))
 		return m, waitEvent(m.client)
@@ -271,6 +277,9 @@ func (m *Model) setStatus(st api.Status) {
 		for _, k := range h.AuthorizedKeys {
 			m.rows = append(m.rows, row{kind: rowKey, host: h.Name, name: k.Name()})
 		}
+		for _, a := range h.Apps {
+			m.rows = append(m.rows, row{kind: rowApp, host: h.Name, name: a.ID})
+		}
 	}
 	for _, p := range st.Profiles {
 		m.rows = append(m.rows, row{kind: rowProfile, host: p.Host, name: p.Name})
@@ -309,6 +318,8 @@ func (m Model) key(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return nm, tea.Batch(cmd, nm.syncBrowser())
 	case modeUSB:
 		return m.usbKey(msg)
+	case modeConfirm:
+		return m.confirmKey(msg)
 	case modeKube:
 		return m.kubeKey(msg)
 	case modeInput:
@@ -457,6 +468,8 @@ func (m Model) toggle(r row) (tea.Model, tea.Cmd) {
 		return m, m.up(r)
 	case rowUSBDevice:
 		return m.toggleUSB(r.name)
+	case rowApp:
+		return m.toggleApp(r)
 	default:
 		return m.remove(r)
 	}
@@ -510,6 +523,8 @@ func (m Model) down(r row) tea.Cmd {
 // a profile or a host.
 func (m Model) remove(r row) (tea.Model, tea.Cmd) {
 	switch r.kind {
+	case rowApp:
+		return m.removeApp(r)
 	case rowUSBDevice:
 		if m.usbDevice(r.name).Host == "" {
 			return m, nil
@@ -849,6 +864,8 @@ func (m Model) render() string {
 		body = m.form.view()
 	case modeUSB:
 		body = m.usbView()
+	case modeConfirm:
+		body = m.confirmView()
 	case modeKube:
 		body = m.kubeView(bodyHeight)
 	case modeInput:
@@ -897,6 +914,8 @@ func (m Model) footer() string {
 		return "tab/↓ next field · ↑ back · ←/→ choose · enter next, then add · esc back"
 	case modeUSB:
 		return "↑↓ move · enter share · esc back"
+	case modeConfirm:
+		return "y move it here · f move, killing it if it doesn't quit · n leave it"
 	case modeKube:
 		return "enter forward · type to filter · ↑↓ move · tab context · ctrl+r refresh · esc back"
 	}
@@ -936,6 +955,14 @@ func (m Model) enterHint() string {
 		if m.usbStatus(r.host, r.name).AdHoc {
 			return "enter stop sharing"
 		}
+	case rowApp:
+		a := m.appStatus(r.host, r.name)
+		switch {
+		case appRunning(a):
+			return "x quit"
+		case a.Profile != "" && a.State != api.AppStopping:
+			return "enter run"
+		}
 	case rowUSBDevice:
 		d := m.usbDevice(r.name)
 		if d.Host == "" {
@@ -962,6 +989,8 @@ func (m Model) rowLines(height int) []string {
 			w = ansi.StringWidth(m.title(r.host))
 		case rowForward:
 			w = len(forwardName(m.forwardStatus(r.host, r.name)))
+		case rowApp:
+			w = ansi.StringWidth("app " + m.appStatus(r.host, r.name).Title())
 		}
 		nameW = max(nameW, w+2)
 	}
@@ -1007,6 +1036,7 @@ func sectionTitle(k rowKind) string {
 func (m Model) rowLine(r row, selected bool, nameW int) string {
 	var state api.State
 	var name, info, extra string
+	stateText := ""
 	switch r.kind {
 	case rowHost:
 		h := m.hostStatus(r.host)
@@ -1043,6 +1073,13 @@ func (m Model) rowLine(r row, selected bool, nameW int) string {
 		k := m.keyStatus(r.host, r.name)
 		state, name, info = k.State, "  key "+r.name, source(k.Profiles, false)
 		extra = k.Detail()
+	case rowApp:
+		a := m.appStatus(r.host, r.name)
+		state, stateText, name, info = appState(a.State), string(a.State), "  app "+a.Title(), a.Profile
+		if a.Profile == "" {
+			info = "ad-hoc"
+		}
+		extra = a.Detail()
 	case rowUSBDevice:
 		d := m.usbDevice(r.name)
 		state, name, info = api.StateDown, d.BusID, d.Title()
@@ -1063,7 +1100,10 @@ func (m Model) rowLine(r row, selected bool, nameW int) string {
 	if selected {
 		marker = "▸ "
 	}
-	text := fmt.Sprintf("%-*s %-9s %s", nameW, name, state, info)
+	if stateText == "" {
+		stateText = string(state)
+	}
+	text := fmt.Sprintf("%-*s %-9s %s", nameW, name, stateText, info)
 	if selected {
 		text = styleSelected.Render(text)
 	}
@@ -1187,6 +1227,19 @@ func (m Model) detail() string {
 				return styleErr.Render(d.Title() + ": " + e)
 			}
 		}
+	case rowApp:
+		a := m.appStatus(r.host, r.name)
+		if a.Error != "" {
+			return styleErr.Render(a.Title() + ": " + a.Error)
+		}
+		var about []string
+		if len(a.Command) > 0 {
+			about = append(about, strings.Join(a.Command, " "))
+		}
+		if a.LogPath != "" {
+			about = append(about, "log: "+a.LogPath)
+		}
+		return styleFaint.Render(strings.Join(about, " · "))
 	case rowProfile:
 		if e := m.profileStatus(r.name).Error; e != "" {
 			return styleErr.Render(r.name + ": " + e)
@@ -1257,6 +1310,8 @@ var helpLines = []string{
 	"  o            open the selected forward in the browser",
 	"  m            add an ad-hoc mount on the selected host (SRC DST, one side remote:PATH;",
 	"               or pvc:[CONTEXT/]NS/CLAIM [DST] for a Kubernetes claim)",
+	"  enter        on an app: run it here (asks first if it's open on another machine)",
+	"  x            on an app: ask it to quit (it may ask to save first)",
 	"  K / p        pick a Kubernetes claim to mount, with kubectl on the selected host",
 	"               (\"local\": kubectl on this machine)",
 	"",

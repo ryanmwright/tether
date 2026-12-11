@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T10, T12, T13, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T13, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1031,7 +1031,7 @@ can reuse it.
 - In `notify.go`, notify on `failed` and `lost`.
 - **Deps**: T6. **Done**: `TestBuild` and `TestChanges` extended and passing.
 
-**T11. TUI**
+**T11. TUI** (done; see "Findings from implementation (T11)")
 - Add `rowApp` rows, Enter to launch and `x` to stop, the "comes from profile"
   message, and an ad-hoc app form in `add.go`/`form.go`.
 - **Deps**: T6. **Done**: `tui_test.go` cases using `fakeClient`.
@@ -1800,6 +1800,32 @@ other than Plasma.
   windows vanish at once.
 - Not checked by hand in the Plasma VM; `TestBuildApps` and `TestChanges`
   cover it.
+
+## Findings from implementation (T11, 2026-12-11)
+
+- **App rows** (`rowApp`) come after each host's lent keys: `app <label>`,
+  the app state in the state column (dot: ● running, ◌ starting or
+  quitting, ✕ failed or lost, ◐ elsewhere, ○ otherwise), the profile or
+  `ad-hoc`, and `Detail()`. The detail line shows the error, or the
+  command and the log path (`tether app logs` follows it). Like the tray,
+  the rows show apps of active profiles and ad-hoc ones.
+- **Enter** runs a profile's app that isn't running, on the TUI's own
+  `WAYLAND_DISPLAY`. On a running app it only says that `x` quits it, so
+  Enter never closes an app. An ad-hoc app that ended isn't run again from
+  its row (its env and flags aren't in the status); the Add menu does that.
+- **`x`** asks a running app to quit (`app.stop`). On a profile's app
+  that isn't running it says the app comes from the profile, as with
+  lent keys.
+- **The confirm box** (`modeConfirm`) shows `AppResult.Confirm`'s message:
+  `y` moves it here, `f` moves it and kills it there if it doesn't quit in
+  time (`--force`), `n`/esc leaves it.
+- **Add menu**: "Run an app on HOST, its windows here" (`w`), a form with
+  the command (split like a shell would, without expansion), the D-Bus
+  mode (private or the host's session) and optional `KEY=VALUE`
+  environment. Not offered on the `local` host, where ad-hoc apps aren't
+  allowed. No field for `--waypipe-arg`; the CLI has it.
+- Not checked by hand in the Plasma VM; `apps_test.go` covers it with
+  `fakeClient`.
 
 ## Findings from implementation (T12, 2026-12-11)
 
