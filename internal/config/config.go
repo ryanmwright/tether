@@ -408,8 +408,8 @@ func (c *Config) Validate() error {
 		} else if !known {
 			errs = append(errs, fmt.Errorf("profiles.%s.host: unknown host %q", name, p.Host))
 		}
-		if host.Local && (p.GPG || p.GPGSSH || len(p.USB) > 0 || len(p.AuthorizedKeys) > 0 || len(p.Apps) > 0) {
-			errs = append(errs, fmt.Errorf("profiles.%s: host %q is local, so it can only have PVC mounts and Kubernetes forwards", name, p.Host))
+		if host.Local && (p.GPG || p.GPGSSH || len(p.USB) > 0 || len(p.AuthorizedKeys) > 0) {
+			errs = append(errs, fmt.Errorf("profiles.%s: host %q is local, so it can only have PVC mounts, Kubernetes forwards and apps", name, p.Host))
 		}
 		for i, f := range p.Forwards {
 			_, spec, err := forward.ParseInput(f)

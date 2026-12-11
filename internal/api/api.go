@@ -45,7 +45,7 @@ const (
 // method or field that clients rely on is added or changed, so a client can
 // tell it's talking to an older daemon left running across an upgrade.
 // Daemons from before it existed report 0.
-const ProtocolVersion = 9
+const ProtocolVersion = 10
 
 // Application error codes (outside the range reserved by JSON-RPC).
 const (
@@ -196,14 +196,33 @@ type AppRunParams struct {
 	// on. Empty: the daemon's own, or else the first display it finds.
 	WaylandDisplay string `json:"wayland_display,omitempty"`
 	RuntimeDir     string `json:"runtime_dir,omitempty"`
+
+	// Confirm moves a profile's app here if it's open elsewhere (its move
+	// setting is "ask"). Force kills it there if it doesn't quit in time.
+	Confirm bool `json:"confirm,omitempty"`
+	Force   bool `json:"force,omitempty"`
+}
+
+// AppConfirm is app.run's answer when the app is open elsewhere and moving
+// it here needs the user's say: nothing was started. Run it again with
+// Confirm to move it.
+type AppConfirm struct {
+	// Where is "other" (shown on another machine through tether) or
+	// "native" (open on the host itself).
+	Where   string `json:"where"`
+	Owner   string `json:"owner,omitempty"` // the machine it's on, if known
+	PIDs    []int  `json:"pids,omitempty"`  // its processes on the host
+	Message string `json:"message"`         // the question to ask
 }
 
 // AppResult is returned by app.run, once the app runs on the remote, and
 // by app.stop, once the app has been asked to quit.
 type AppResult struct {
-	ID         string `json:"id"`
-	Host       string `json:"host"`
-	Generation uint64 `json:"generation"`
+	ID   string `json:"id"`
+	Host string `json:"host"`
+	// Confirm, when set, means nothing started: the app is open elsewhere.
+	Confirm    *AppConfirm `json:"confirm,omitempty"`
+	Generation uint64      `json:"generation"`
 }
 
 // AppStopParams names an app to ask to quit: its AppStatus.ID.

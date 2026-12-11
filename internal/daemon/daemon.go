@@ -72,7 +72,7 @@ type Daemon struct {
 	adhocUSB   map[string]map[string]wantUSB     // host -> device spec -> device
 	adhocHosts map[string]config.Host            // hosts added at runtime, not in the config
 	home       string                            // for ~ in local mount paths
-	kubectl    bool                              // kubectl is installed here: offer the built-in local host
+	kubectl    bool                              // kubectl is installed here: offer the built-in local host (also offered for profiles on it)
 	autoSeen   map[string]bool                   // "host/x", "profile/x" -> autoconnect as last applied
 	sessions   map[string]*sessionHandle
 	usb        *localUSB
@@ -129,7 +129,7 @@ func Run(ctx context.Context, opts Options) error {
 	})
 	d.home, _ = os.UserHomeDir()
 	_, noKubectl := exec.LookPath("kubectl")
-	d.kubectl = noKubectl == nil && !opts.NoLocalHost
+	d.kubectl = noKubectl == nil
 	d.recent = loadRecent(opts.RecentFile)
 	d.logs = &logRing{publish: d.publishLog}
 	d.log = slog.New(&logTee{inner: opts.Logger.Handler(), ring: d.logs})
@@ -333,7 +333,7 @@ func (d *Daemon) host(name string) (config.Host, bool) {
 	if h, ok := d.adhocHosts[name]; ok {
 		return h, true
 	}
-	if name == config.LocalHost && d.kubectl && d.cfg.Defaults.LocalHost {
+	if name == config.LocalHost && d.cfg.Defaults.LocalHost && !d.opts.NoLocalHost && (d.kubectl || d.profileOn(config.LocalHost)) {
 		return config.Host{Local: true}, true
 	}
 	return config.Host{}, false
@@ -1218,4 +1218,14 @@ func sdNotify(state string) error {
 	defer c.Close()
 	_, err = c.Write([]byte(state))
 	return err
+}
+
+// profileOn says whether a profile uses host name. Callers hold d.mu.
+func (d *Daemon) profileOn(name string) bool {
+	for _, p := range d.cfg.Profiles {
+		if p.Host == name {
+			return true
+		}
+	}
+	return false
 }

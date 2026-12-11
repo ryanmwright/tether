@@ -47,6 +47,7 @@ dbus = "session"
 env = { KATE_FOO = "1" }
 waypipe_args = ["--video=hw"]
 restart = "on-failure"
+move = "auto"
 quit = ["qdbus", "org.kde.kate", "/MainApplication", "quit"]
 quit_timeout = "30s"
 
@@ -89,7 +90,7 @@ args = ["~/proj"]
 	}
 	kate, meld, dg := p.Apps[0], p.Apps[1], p.Apps[2]
 	if kate.ID("work") != "work/kate" || kate.DisplayLabel() != "Kate" || kate.DBusMode() != DBusSession ||
-		kate.RestartPolicy() != RestartOnFailure || kate.QuitTimeoutOrDefault() != 30*time.Second ||
+		kate.RestartPolicy() != RestartOnFailure || kate.MoveMode() != MoveAuto || kate.QuitTimeoutOrDefault() != 30*time.Second ||
 		kate.Env["KATE_FOO"] != "1" || len(kate.Quit) != 4 || !kate.ShowInLauncher() {
 		t.Errorf("kate = %+v", kate)
 	}
@@ -172,7 +173,8 @@ func TestParseErrors(t *testing.T) {
 		{"app empty quit", app(`name = "a"` + "\ncommand = [\"x\"]\nquit = []"), []string{"apps[0]: quit: must not be empty"}},
 		{"app bad quit timeout", app(`name = "a"` + "\ncommand = [\"x\"]\nquit_timeout = \"soon\""), []string{"invalid duration"}},
 		{"app unknown key", app(`name = "a"` + "\ncommand = [\"x\"]\nbackend = \"xpra\""), []string{"unknown keys: profiles.p.apps.backend"}},
-		{"app on local host", "[hosts.h]\nlocal = true\n[profiles.p]\nhost = \"h\"\n[[profiles.p.apps]]\nname = \"a\"\ncommand = [\"x\"]\n", []string{`host "h" is local`}},
+		{"app bad move", app(`name = "a"` + "\ncommand = [\"x\"]\nmove = \"maybe\""), []string{"apps[0]: move: must be"}},
+		{"gpg on local host", "[hosts.h]\nlocal = true\n[profiles.p]\nhost = \"h\"\ngpg = true\n", []string{`host "h" is local`}},
 		{"bad waypipe", "[defaults]\nwaypipe = \"-x\"", []string{"defaults.waypipe: invalid path"}},
 		{"relative mount", "[hosts.h]\n[profiles.p]\nhost = \"h\"\n[[profiles.p.mounts]]\ndirection = \"remote-to-local\"\nremote = \"x\"\nlocal = \"rel/path\"\n", []string{"must be absolute or start with ~/"}},
 	}
@@ -235,6 +237,9 @@ host = "local"
 [[profiles.here.mounts]]
 pvc = "db/cache"
 local = "~/mnt/cache"
+[[profiles.here.apps]]
+name = "kate"
+command = ["kate"]
 `))
 	if err != nil {
 		t.Fatal(err)

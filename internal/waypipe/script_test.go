@@ -60,10 +60,11 @@ func TestScriptPrelude(t *testing.T) {
 
 func TestParseOutput(t *testing.T) {
 	var o Output
-	for _, l := range []string{"key=org.kde.kate", "pid=42", "some app output", "app_exit=7", "moved=1"} {
+	for _, l := range []string{"key=org.kde.kate", "pid=42", "some app output", "app_exit=7", "moved=1", "moved_to=office", "found=other", "found_owner=home", "found_pids=12 34"} {
 		o.ParseLine(l)
 	}
-	if o.Key != "org.kde.kate" || o.PID != 42 || o.AppExit == nil || *o.AppExit != 7 || !o.Moved {
+	if o.Key != "org.kde.kate" || o.PID != 42 || o.AppExit == nil || *o.AppExit != 7 || !o.Moved || o.MovedTo != "office" ||
+		o.Found != "other" || o.FoundOwner != "home" || !slices.Equal(o.FoundPIDs, []int{12, 34}) {
 		t.Errorf("output = %+v", o)
 	}
 }
@@ -214,7 +215,9 @@ func (e *env) start(a App, extraEnv ...string) *started {
 	if a.Socket == "" {
 		a.Socket = filepath.Join(e.run, "tether-waypipe-test.sock")
 	}
-	a.Owner, a.OwnerID = "home", "home-1234"
+	if a.OwnerID == "" {
+		a.Owner, a.OwnerID = "home", "home-1234"
+	}
 	cmd := exec.Command(filepath.Join(e.bin, "sh"), "-c", a.Command())
 	cmd.Env = append(withoutEnv(os.Environ(), "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY"),
 		"PATH="+e.path, "HOME="+filepath.Join(e.dir, "home"), "XDG_RUNTIME_DIR="+e.run,

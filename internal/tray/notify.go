@@ -87,6 +87,17 @@ func Changes(prev, cur api.Status) []Notice {
 				notices = append(notices, Notice{Key: key + ":key:" + k.Name(), Summary: h.Title() + ": lending key " + k.Source + " failed", Body: k.Error})
 			}
 		}
+		oldApp := map[string]api.AppStatus{}
+		for _, a := range old.Apps {
+			oldApp[a.ID] = a
+		}
+		for _, a := range h.Apps {
+			if a.State == api.AppElsewhere && oldApp[a.ID].State != api.AppElsewhere {
+				// e.g. "Kate: moved to office-laptop"
+				notices = append(notices, Notice{Key: key + ":app:" + a.ID, Summary: a.Title() + ": " + a.Detail(),
+					Body: "Run it here again to bring it back."})
+			}
+		}
 	}
 	return notices
 }

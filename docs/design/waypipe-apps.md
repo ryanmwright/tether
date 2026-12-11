@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T6 and T8 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T6, T8 and T18 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1430,6 +1430,108 @@ on both left nothing on the laptop.
   options it sets (the flake has no Home Manager input). It checks the
   daemon's PATH, `home.packages`, the packages, the polkit rule and the
   assertion.
+
+## Findings from implementation (T18, 2026-12-11)
+
+Graceful move, in both directions. Checked in the Plasma VM with real Kate:
+the laptop user ran its own tether with Kate in a profile on its `local`
+host, showing on a headless KWin (`kwin_wayland --virtual`). From home,
+`tether app run office/kate` asked first, and with `--yes` the laptop's
+Kate quit over D-Bus and opened at home in about 4s. The laptop showed
+`elsewhere — moved to plasma`. `tether app run --yes here/kate` on the
+laptop then took it back the same way, with no waypipe left over.
+DataGrip wasn't tried (it needs a JetBrains account).
+
+**The move check is part of the launch script**, not a separate script.
+That's one round trip and one place where the registry key is worked out
+(desktop entry `StartupWMClass`, Flatpak ID, `app_id`).
+
+- New exits: **6** (`waypipe.ExitFound`): the app is open elsewhere and
+  nothing was started; **7** (`ExitBusy`): it didn't quit there in time.
+  New output lines: `found=here|other|native`, `found_owner=`,
+  `found_pids=` and, from the machine that lost the app, `moved_to=`.
+- **Every process tether launches gets `TETHER_APP_KEY=<key>`** (also passed
+  into Flatpaks). The native scan skips processes that carry it while their
+  registry entry is live. A process carrying another key with a live entry
+  counts as that entry, so an ad-hoc `kate` and a profile's
+  `org.kde.kate` still find each other.
+- **Native scan**: `ps -ww -u $uid -o pid=,args=`. The first word's base
+  name (with the leading `.` and `-wrapped` of Nix wrappers stripped)
+  matches the command's. For an interpreter (`sh`, `bash`, `python*`, …)
+  the second word is checked instead. For JetBrains, a command whose real
+  path is `<home>/bin/x` with `<home>/product-info.json` also matches any
+  process with `<home>/` in its arguments. Flatpaks use `flatpak ps`
+  (`application`, `child-pid`). Only processes with the same
+  `XDG_RUNTIME_DIR` count, like the registry, so another login's copy
+  doesn't.
+- Registry entries gain `backend=` (`waypipe` or `native`) and `unit=`
+  (the scope, so `--force` can kill all of it). The taking machine
+  writes `<entry>.<script_pid>.moved_to` with its hostname before sending
+  SIGUSR1.
+- Which case applies: a `waypipe` entry from another machine is `other`;
+  any `native` entry is `native` (it's on that machine's own screen, even
+  when the IDs match, as they did in the one-VM test); a `waypipe` entry
+  with this machine's own ID is a leftover, taken back without asking; for
+  a native launch, its own `native` entry or an unregistered copy is
+  `here` (already open, nothing starts).
+
+**Carrying out the move**
+
+- **Moves are patient.** SIGUSR1 now asks the app to quit and waits as
+  long as it takes, like `stop`, instead of using the quit timeout and then
+  closing the display. The taking machine waits up to *its own*
+  `quit_timeout`. If the app hasn't quit by then (e.g. Kate showing
+  "save?" on the other machine), the launch fails with exit 7 and the old
+  copy keeps waiting. `--force` (`AppRunParams.Force`) kills it instead:
+  the entry's scope, or the PIDs found.
+- An unregistered native copy is quit as the T3 strategy says: `quit`, or
+  `qdbus <key> /MainApplication quit` on the bus from the process's own
+  environment for `org.kde.*`, or SIGTERM to the PIDs found (the
+  sandboxed child for a Flatpak).
+- **Launches nobody asked for don't take the app.** Autostart and
+  on-failure relaunches run the check as `ask` without confirming. An app
+  found elsewhere is marked `elsewhere` ("open on <machine>") and isn't
+  retried. That prevents two machines taking it back and forth.
+- **Ad-hoc launches don't check** (`move = "never"`). Running a command by
+  hand runs it.
+
+**The `local` host**
+
+- Apps on it run through the same script, with `backend = native`: no
+  waypipe and no private bus. It runs on the caller's display (sent as a
+  full socket path) and the session bus. Where user systemd is reachable
+  the app runs in its own scope, `tether-native-<key>-<pid>`. That takes it
+  out of `tether.service`'s cgroup, so restarting tether doesn't kill it.
+- The script stays running and registers the app (so others find it and
+  can move it cleanly by SIGUSR1). The daemon tracks it like any other
+  app, so `app ls` shows it running. **Losing the channel (tether stops or
+  restarts) leaves the app running**; `stop` quits it. After a tether
+  restart, the app still running counts as a copy tether didn't start, so
+  running it again says it's already open. Status comes from the tracking
+  script, not from repeated process matching, as the design had it.
+- The built-in `local` host is now offered when a profile uses it, not
+  only when kubectl is installed. Profiles on a local host may have apps.
+
+**API, CLI and tray**
+
+- `AppRunParams` gains `Confirm` and `Force`. When moving needs the user's
+  say, `app.run` returns no error and `AppResult.Confirm` holds
+  `AppConfirm{Where, Owner, PIDs, Message}`. The app shows `elsewhere`
+  until it's moved. `ProtocolVersion` is 10.
+- `tether app run` asks `[y/N]` when stdin is a terminal. Otherwise it
+  prints the question and fails, pointing to `--yes`. `--force` is the
+  kill.
+- The tray notifies when an app turns `elsewhere` ("Kate: moved to
+  office-laptop"), through its existing notice path. The daemon itself
+  sends nothing.
+
+**Not done here**
+
+- Launcher entries for `local` apps (`Name=<label>`, no host suffix):
+  they belong with the rest of the launcher work in T16.
+- The tray dialog and TUI confirm box for the question: T9/T10, which
+  don't exist yet. Both get `AppResult.Confirm`.
+- DataGrip by hand, and a Flatpak move (Flatpak isn't in the VM).
 
 ## T0 results (partial, 2026-12-11)
 

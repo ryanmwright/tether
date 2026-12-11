@@ -123,6 +123,12 @@ type appLaunch struct {
 	app                 config.App
 	profile             string
 	display, runtimeDir string // the caller's; empty to find one
+	// move says what to do when the app is open elsewhere already;
+	// confirm says the user agreed to move it here, and force to kill it
+	// if it doesn't quit.
+	move           config.MoveMode
+	confirm, force bool
+	native         bool // on the local host: run here, natively
 }
 
 type appReply struct {
@@ -229,7 +235,13 @@ func (s *session) syncApps(ctx context.Context, m *openssh.Master, w want, rt *a
 		}
 		wa := w.apps[id]
 		st := s.appSnapshot(id)
-		launch := appLaunch{id: id, app: wa.app, profile: wa.profile, display: st.display, runtimeDir: st.runtimeDir}
+		// Launches nobody asked for just now don't take the app from where
+		// it's open: it shows as elsewhere instead.
+		launch := appLaunch{id: id, app: wa.app, profile: wa.profile, display: st.display, runtimeDir: st.runtimeDir,
+			move: config.MoveAsk}
+		if wa.app.MoveMode() == config.MoveNever {
+			launch.move = config.MoveNever
+		}
 		switch {
 		case st.state == api.AppElsewhere:
 			// Only an explicit launch takes it back.
@@ -297,11 +309,15 @@ func (s *session) launchApp(ctx context.Context, m *openssh.Master, rt *appRunti
 }
 
 func (s *session) startApp(ctx context.Context, m *openssh.Master, w want, rt *appRuntime, l appLaunch) (*appProc, error) {
-	if m.IsLocal() {
-		return nil, errors.New("apps can't run on the local host")
-	}
-	remote, err := s.ensureAppTransport(ctx, m, w, rt, l.display, l.runtimeDir)
-	if err != nil {
+	// On the local host, the app runs natively, on this machine's display.
+	native := m.IsLocal()
+	var remote, display string
+	var err error
+	if native {
+		if display, err = nativeDisplay(l.display, l.runtimeDir); err != nil {
+			return nil, err
+		}
+	} else if remote, err = s.ensureAppTransport(ctx, m, w, rt, l.display, l.runtimeDir); err != nil {
 		return nil, err
 	}
 	a := l.app
@@ -315,6 +331,11 @@ func (s *session) startApp(ctx context.Context, m *openssh.Master, w want, rt *a
 		Quit:        a.Quit,
 		QuitTimeout: a.QuitTimeoutOrDefault(),
 		WaypipeArgs: slices.Concat(w.waypipeArgs, a.WaypipeArgs),
+		Native:      native,
+		Display:     display,
+		Move:        string(cmp.Or(l.move, config.MoveNever)),
+		Confirmed:   l.confirm,
+		Force:       l.force,
 		Socket:      remote,
 		Owner:       s.owner,
 		OwnerID:     s.gpgID,
@@ -395,6 +416,17 @@ func (s *session) startApp(ctx context.Context, m *openssh.Master, w want, rt *a
 		poke(s.appDied)
 	}()
 	return p, nil
+}
+
+// nativeDisplay is the socket of the Wayland display a native app goes on:
+// a full path, since the launch script's runtime directory is the daemon's,
+// not necessarily the caller's.
+func nativeDisplay(fromCaller, runtimeDir string) (string, error) {
+	d, err := waypipe.ResolveDisplay(fromCaller, runtimeDir)
+	if err != nil || filepath.IsAbs(d) {
+		return d, err
+	}
+	return filepath.Join(cmp.Or(runtimeDir, os.Getenv("XDG_RUNTIME_DIR")), d), nil
 }
 
 // ensureAppTransport starts the local waypipe client and forwards the
@@ -559,7 +591,20 @@ func classifyExit(p *appProc) (state api.AppState, code int, msg string, restart
 	quick := time.Since(since) < handoffWindow
 	switch {
 	case p.out.Moved || (code == waypipe.ExitMoved && p.out.AppExit == nil):
-		return api.AppElsewhere, code, "moved to another machine", false
+		return api.AppElsewhere, code, "moved to " + cmp.Or(p.out.MovedTo, "another machine"), false
+	case code == waypipe.ExitFound && p.out.AppExit == nil:
+		switch p.out.Found {
+		case "here":
+			return api.AppAvailable, code, "already open on this machine", false
+		case "other":
+			return api.AppElsewhere, code, "open on " + cmp.Or(p.out.FoundOwner, "another machine"), false
+		}
+		if p.out.FoundOwner != "" {
+			return api.AppElsewhere, code, "open on " + p.out.FoundOwner, false
+		}
+		return api.AppElsewhere, code, "open on the remote itself", false
+	case code == waypipe.ExitBusy && p.out.AppExit == nil:
+		return api.AppElsewhere, code, cmp.Or(p.lastErr, "didn't quit where it's open"), false
 	case p.stopping:
 		return api.AppExited, code, "", false
 	case code == 0 && quick:
@@ -799,53 +844,97 @@ type appRun struct {
 	WaypipeArgs  []string
 	// The caller's display, to show the app on; empty to find one.
 	WaylandDisplay, RuntimeDir string
+	// Confirm moves the app here if it's open elsewhere; Force kills it
+	// there if it doesn't quit in time.
+	Confirm, Force bool
 }
 
 // runApp launches an app, bringing its profile (or host) up first if it's
 // down, and waits until the app runs on the remote or fails to. It returns
-// the app's ID. An app that's already running isn't started twice.
-func (d *Daemon) runApp(ctx context.Context, r appRun) (string, error) {
+// the app's ID. An app that's already running isn't started twice. If the
+// app is open elsewhere and moving it here needs the user's say, it starts
+// nothing and returns what to ask.
+func (d *Daemon) runApp(ctx context.Context, r appRun) (string, *api.AppConfirm, error) {
 	l, host, err := d.appLaunch(r)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	d.mu.Lock()
 	h := d.sessions[host]
 	d.mu.Unlock()
 	if h == nil {
-		return "", fmt.Errorf("unknown host %q", host)
+		return "", nil, fmt.Errorf("unknown host %q", host)
 	}
-	ctx, cancel := context.WithTimeout(ctx, connectTimeout+appStartTimeout)
+	// Moving the app here first may take its quit timeout.
+	ctx, cancel := context.WithTimeout(ctx, connectTimeout+appStartTimeout+l.app.QuitTimeoutOrDefault())
 	defer cancel()
 	p, err := h.s.requestApp(ctx, appRequest{launch: &l})
 	if err != nil {
-		return l.id, err
+		return l.id, nil, err
 	}
 	select {
 	case <-p.started:
 	case <-ctx.Done():
-		return l.id, fmt.Errorf("%s hasn't started yet; see its log", l.id)
+		return l.id, nil, fmt.Errorf("%s hasn't started yet; see its log", l.id)
 	}
 	// An app that hands off to a copy already on the remote exits within
 	// the hand-off window: wait that long, so the caller hears about it.
-	p.mu.Lock()
-	left := handoffWindow - time.Since(p.ready)
-	p.mu.Unlock()
-	t := time.NewTimer(left)
-	defer t.Stop()
 	select {
 	case <-p.done:
-	case <-t.C:
-	case <-ctx.Done():
-	}
-	select {
-	case <-p.done:
-		if state, _, msg, _ := classifyExit(p); state != api.AppExited {
-			return l.id, errors.New(msg)
-		}
 	default:
+		p.mu.Lock()
+		left := handoffWindow - time.Since(p.ready)
+		p.mu.Unlock()
+		t := time.NewTimer(left)
+		defer t.Stop()
+		select {
+		case <-p.done:
+		case <-t.C:
+		case <-ctx.Done():
+		}
 	}
-	return l.id, nil
+	select {
+	case <-p.done:
+	default:
+		return l.id, nil, nil
+	}
+	p.mu.Lock()
+	out, code := p.out, p.exitCode
+	p.mu.Unlock()
+	if code == waypipe.ExitFound && out.AppExit == nil && out.Found != "here" {
+		title := cmp.Or(h.s.currentWant().title, host)
+		if l.native {
+			title = "" // it would be this machine
+		}
+		return l.id, moveQuestion(l.app, out, title), nil
+	}
+	if state, _, msg, _ := classifyExit(p); state != api.AppExited {
+		if code == waypipe.ExitBusy && out.AppExit == nil {
+			msg += "; try again, or force it to close"
+		}
+		return l.id, nil, errors.New(msg)
+	}
+	return l.id, nil, nil
+}
+
+// moveQuestion asks whether to move app here from where the launch script
+// found it open. hostTitle names the host the app runs on, or is empty for
+// this machine.
+func moveQuestion(app config.App, out waypipe.Output, hostTitle string) *api.AppConfirm {
+	c := &api.AppConfirm{Where: out.Found, Owner: out.FoundOwner, PIDs: out.FoundPIDs}
+	name := app.DisplayLabel()
+	switch {
+	case out.Found == "other" && hostTitle == "":
+		c.Message = fmt.Sprintf("%s is open on %s, shown there through tether. Close it there and open it here? It's asked to quit, and may ask there whether to save first.",
+			name, cmp.Or(out.FoundOwner, "another machine"))
+	case out.Found == "other":
+		c.Message = fmt.Sprintf("%s is open on %s (from %s). Close it there and open it here? It's asked to quit, and may ask there whether to save first.",
+			name, cmp.Or(out.FoundOwner, "another machine"), hostTitle)
+	default:
+		c.Message = fmt.Sprintf("%s is open on %s. Close it there and open it here? It's asked to quit; unsaved work there, and anything it holds only in memory, may be lost.",
+			name, cmp.Or(out.FoundOwner, hostTitle))
+	}
+	return c
 }
 
 // appLaunch works out what r launches, and on which host, marking the
@@ -853,7 +942,7 @@ func (d *Daemon) runApp(ctx context.Context, r appRun) (string, error) {
 func (d *Daemon) appLaunch(r appRun) (appLaunch, string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	l := appLaunch{display: r.WaylandDisplay, runtimeDir: r.RuntimeDir}
+	l := appLaunch{display: r.WaylandDisplay, runtimeDir: r.RuntimeDir, confirm: r.Confirm, force: r.Force}
 	if r.Profile != "" {
 		p, ok := d.cfg.Profiles[r.Profile]
 		if !ok {
@@ -863,7 +952,10 @@ func (d *Daemon) appLaunch(r appRun) (appLaunch, string, error) {
 		if i < 0 {
 			return l, "", rpc.Errorf(api.CodeNotFound, "profile %s has no app %q", r.Profile, r.App)
 		}
-		l.app, l.profile, l.id = p.Apps[i], r.Profile, p.Apps[i].ID(r.Profile)
+		l.app, l.profile, l.id, l.move = p.Apps[i], r.Profile, p.Apps[i].ID(r.Profile), p.Apps[i].MoveMode()
+		if h, ok := d.host(p.Host); ok {
+			l.native = h.Local
+		}
 		if !d.active[r.Profile] {
 			d.active[r.Profile] = true
 			d.recompute()
@@ -884,11 +976,12 @@ func (d *Daemon) appLaunch(r appRun) (appLaunch, string, error) {
 		return l, "", rpc.Errorf(api.CodeNotFound, "no host named %q", r.Host)
 	}
 	if host.Local {
-		return l, "", errors.New("apps can't run on the local host")
+		return l, "", errors.New("ad-hoc apps can't run on the local host; list the app in a profile on it")
 	}
 	name := safeName(filepath.Base(r.Command[0]))
 	l.app = config.App{Name: name, Command: r.Command, Env: r.Env, DBus: r.DBus, WaypipeArgs: r.WaypipeArgs}
 	l.id = r.Host + ":" + name
+	l.move = config.MoveNever // a command run by hand: run it, whatever else runs
 	if h := d.sessions[r.Host]; h != nil {
 		h.s.mu.Lock()
 		for n := 2; h.s.apps[l.id] != nil && h.s.apps[l.id].active(); n++ {
@@ -933,10 +1026,10 @@ func (d *Daemon) handleAppRun(ctx context.Context, params json.RawMessage) (any,
 	if p.Profile != "" && (p.App == "" || len(p.Command) > 0) {
 		return nil, rpc.Errorf(rpc.CodeInvalidParams, "a profile's app takes its name, and no command")
 	}
-	id, err := d.runApp(ctx, appRun{
+	id, confirm, err := d.runApp(ctx, appRun{
 		Profile: p.Profile, App: p.App,
 		Host: p.Host, Command: p.Command, Env: p.Env, DBus: config.DBusMode(p.DBus), WaypipeArgs: p.WaypipeArgs,
-		WaylandDisplay: p.WaylandDisplay, RuntimeDir: p.RuntimeDir,
+		WaylandDisplay: p.WaylandDisplay, RuntimeDir: p.RuntimeDir, Confirm: p.Confirm, Force: p.Force,
 	})
 	if err != nil {
 		return nil, err
@@ -947,7 +1040,7 @@ func (d *Daemon) handleAppRun(ctx context.Context, params json.RawMessage) (any,
 		host = d.cfg.Profiles[p.Profile].Host
 		d.mu.Unlock()
 	}
-	return api.AppResult{ID: id, Host: host, Generation: d.gen.Load()}, nil
+	return api.AppResult{ID: id, Host: host, Confirm: confirm, Generation: d.gen.Load()}, nil
 }
 
 func (d *Daemon) handleAppStop(ctx context.Context, params json.RawMessage) (any, error) {

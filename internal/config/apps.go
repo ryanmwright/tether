@@ -31,6 +31,9 @@ type App struct {
 	Env         map[string]string `toml:"env"`
 	WaypipeArgs []string          `toml:"waypipe_args"` // after defaults.waypipe_args
 	Restart     RestartPolicy     `toml:"restart"`      // default RestartNever
+	// Move is what launching the app does when it's open elsewhere already:
+	// on the remote itself, or shown on another machine. Default MoveAsk.
+	Move MoveMode `toml:"move"`
 
 	// Quit is a command, run on the remote, that asks the app to quit
 	// cleanly, in place of the usual strategy for its kind.
@@ -68,6 +71,23 @@ const (
 	RestartNever     RestartPolicy = "never"
 	RestartOnFailure RestartPolicy = "on-failure" // after a crash or a lost connection
 )
+
+// MoveMode says what launching an app does when it's open elsewhere.
+type MoveMode string
+
+const (
+	MoveAsk   MoveMode = "ask"   // offer to close it there and open it here
+	MoveAuto  MoveMode = "auto"  // do that without asking
+	MoveNever MoveMode = "never" // open another copy
+)
+
+// MoveMode is the app's move mode, with the default filled in.
+func (a App) MoveMode() MoveMode {
+	if a.Move == "" {
+		return MoveAsk
+	}
+	return a.Move
+}
 
 // DefaultQuitTimeout is how long an app gets to quit cleanly by default.
 const DefaultQuitTimeout = 10 * time.Second
@@ -179,6 +199,11 @@ func (a App) validate() error {
 	case "", RestartNever, RestartOnFailure:
 	default:
 		errs = append(errs, fmt.Errorf("restart: must be %q or %q, not %q", RestartNever, RestartOnFailure, a.Restart))
+	}
+	switch a.Move {
+	case "", MoveAsk, MoveAuto, MoveNever:
+	default:
+		errs = append(errs, fmt.Errorf("move: must be %q, %q or %q, not %q", MoveAsk, MoveAuto, MoveNever, a.Move))
 	}
 	for k, v := range a.Env {
 		if !envNamePattern.MatchString(k) {

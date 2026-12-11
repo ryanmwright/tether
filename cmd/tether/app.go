@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 
 	"github.com/ryanmwright/tether/internal/api"
 )
@@ -74,18 +76,24 @@ func appRunParams(args []string, dbus string, env, waypipeArgs []string) (api.Ap
 func newAppRunCmd(g *globalFlags) *cobra.Command {
 	var dbus string
 	var env, waypipeArgs []string
+	var yes, force bool
 	cmd := &cobra.Command{
 		Use:   "run (PROFILE/APP | HOST [--] COMMAND [ARG...])",
 		Short: "Run an app from a profile, or a command on a host, with its windows here",
 		Long: "Run an app from a profile, or a command on a host, and show its windows\n" +
 			"here. Returns once the app runs on the remote, or with why it didn't. Flags\n" +
-			"go before HOST; everything after HOST is the command.",
+			"go before HOST; everything after HOST is the command.\n\n" +
+			"A profile's app has one copy: if it's open elsewhere (on the host itself, or\n" +
+			"shown on another machine), running it here offers to close it there first\n" +
+			"(its move setting: \"ask\", \"auto\" or \"never\"). It's asked to quit, and is\n" +
+			"left alone if it doesn't within its quit_timeout, unless --force.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			params, err := appRunParams(args, dbus, env, waypipeArgs)
 			if err != nil {
 				return err
 			}
+			params.Confirm, params.Force = yes, force
 			ctx := cmd.Context()
 			c, err := g.connect(ctx)
 			if err != nil {
@@ -96,6 +104,23 @@ func newAppRunCmd(g *globalFlags) *cobra.Command {
 			if err := c.Call(ctx, api.MethodAppRun, params, &res); err != nil {
 				return err
 			}
+			if q := res.Confirm; q != nil {
+				if !isTerminal(cmd.InOrStdin()) {
+					fmt.Fprintln(cmd.ErrOrStderr(), q.Message)
+					return fmt.Errorf("%s: not moved; run with --yes to move it here", res.ID)
+				}
+				if !confirm(cmd, q.Message) {
+					return fmt.Errorf("%s: left where it is", res.ID)
+				}
+				params.Confirm = true
+				fmt.Fprintf(cmd.OutOrStdout(), "%s: closing it there...\n", res.ID)
+				if err := c.Call(ctx, api.MethodAppRun, params, &res); err != nil {
+					return err
+				}
+				if res.Confirm != nil {
+					return fmt.Errorf("%s: still open elsewhere: %s", res.ID, res.Confirm.Message)
+				}
+			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s: running\n", res.ID)
 			return nil
 		},
@@ -104,7 +129,30 @@ func newAppRunCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&dbus, "dbus", "", `D-Bus session for the app: "isolated" (default: a private bus) or "session" (the host desktop's)`)
 	cmd.Flags().StringArrayVar(&env, "env", nil, "set KEY=VALUE in the app's environment (repeatable)")
 	cmd.Flags().StringArrayVar(&waypipeArgs, "waypipe-arg", nil, "extra argument for the remote waypipe server, e.g. --waypipe-arg=--video=hw (repeatable)")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "if it's open elsewhere, close it there and open it here without asking")
+	cmd.Flags().BoolVar(&force, "force", false, "kill it where it's open if it doesn't quit in time")
 	return cmd
+}
+
+// isTerminal says whether r is an interactive terminal.
+func isTerminal(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
+	return err == nil
+}
+
+// confirm asks a yes/no question on the terminal; no is the default.
+func confirm(cmd *cobra.Command, question string) bool {
+	fmt.Fprintf(cmd.OutOrStdout(), "%s [y/N] ", question)
+	line, _ := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true
+	}
+	return false
 }
 
 func newAppLsCmd(g *globalFlags) *cobra.Command {

@@ -1,11 +1,13 @@
 package waypipe
 
 import (
+	"cmp"
 	_ "embed"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +34,8 @@ const (
 	ExitMissing  = 3 // a tool the script needs (waypipe, flatpak, ...) isn't on the remote
 	ExitNotFound = 4 // the app isn't installed on the remote
 	ExitMoved    = 5 // another machine took the app over
+	ExitFound    = 6 // the app is open elsewhere and wasn't moved: see Output.Found
+	ExitBusy     = 7 // the app didn't quit where it was open, in time
 )
 
 // App says how to run one app on the remote.
@@ -49,6 +53,17 @@ type App struct {
 	Quit        []string
 	QuitTimeout time.Duration
 	WaypipeArgs []string // the defaults, then the app's own
+
+	// Native runs the app on the machine the script runs on, on its own
+	// display (Display, if set), with no waypipe: for tether's local host.
+	Native  bool
+	Display string
+	// Move says what to do when the app is open already, elsewhere:
+	// "ask" (report it, unless Confirmed), "auto" or "never" (start
+	// another copy). Force kills a copy that doesn't quit in time.
+	Move      string
+	Confirmed bool
+	Force     bool
 
 	Socket  string // the remote socket forwarded to this machine's client
 	Owner   string // this machine's hostname, for the registry
@@ -89,6 +104,15 @@ func (a App) Script() string {
 		portal = "none"
 	}
 	set("portal", portal)
+	backend := "waypipe"
+	if a.Native {
+		backend = "native"
+	}
+	set("backend", backend)
+	set("display", a.Display)
+	set("move", cmp.Or(a.Move, "ask"))
+	set("confirmed", flag(a.Confirmed))
+	set("force", flag(a.Force))
 	timeout := a.QuitTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -125,6 +149,13 @@ func (a App) Command() string { return remotesh.Command("tether-app", a.Script()
 // StopLine, written to the launch script's stdin, asks it to stop the app.
 const StopLine = "stop\n"
 
+func flag(b bool) string {
+	if b {
+		return "1"
+	}
+	return ""
+}
+
 // words quotes each of args for sh, separated by spaces.
 func words(args []string) string {
 	q := make([]string, len(args))
@@ -140,6 +171,13 @@ type Output struct {
 	PID     int    // the app's PID on the remote, once started
 	AppExit *int   // the app's exit status, if it exited on its own
 	Moved   bool   // another machine took the app over
+	MovedTo string // ... this one (its hostname)
+	// With ExitFound: where the app is open. Found is "here" (on this
+	// machine, for a native launch), "other" (shown on another machine
+	// through tether) or "native" (opened on the remote itself).
+	Found      string
+	FoundOwner string // the machine showing it, for "other" (or running it, for a registered "native")
+	FoundPIDs  []int
 }
 
 // ParseLine adds one line of the script's output to o. It reports whether
@@ -163,6 +201,19 @@ func (o *Output) ParseLine(line string) bool {
 		o.AppExit = &n
 	case "moved":
 		o.Moved = v == "1"
+	case "moved_to":
+		o.MovedTo = v
+	case "found":
+		o.Found = v
+	case "found_owner":
+		o.FoundOwner = v
+	case "found_pids":
+		o.FoundPIDs = nil
+		for f := range strings.FieldsSeq(v) {
+			if n, err := strconv.Atoi(f); err == nil {
+				o.FoundPIDs = append(o.FoundPIDs, n)
+			}
+		}
 	default:
 		return false
 	}

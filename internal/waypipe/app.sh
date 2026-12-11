@@ -14,6 +14,12 @@
 #   env_names    the names app_env exports, for flatpak --env
 #   desktop_awk  the program in desktop.awk
 #   waypipe_args the waypipe options, quoted for eval
+#   backend      waypipe | native (run the app here, on this machine's own display)
+#   move         ask | auto | never: what to do when the app is already open
+#                elsewhere (see "move check" below)
+#   confirmed    1 if the user said to move it here; force 1 to kill it if it
+#                won't quit in time
+#   display      for native: the WAYLAND_DISPLAY to show it on, if not inherited
 # and the functions app_env and quit_cmd, and puts the app's words (command
 # and args, or just args) in "$@".
 #
@@ -23,9 +29,11 @@
 # seconds.
 #
 # Standard output carries key=value lines for tether: key=, pid=, app_exit=,
-# moved=. Exit status: ExitMissing (3) a tool is missing, ExitNotFound (4)
-# the app isn't installed, ExitMoved (5) another machine took the app,
-# otherwise the app's own status.
+# moved=, moved_to=, found=, found_owner=, found_pids=. Exit status:
+# ExitMissing (3) a tool is missing, ExitNotFound (4) the app isn't installed,
+# ExitMoved (5) another machine took the app, ExitFound (6) the app is open
+# elsewhere and wasn't moved (see found=), ExitBusy (7) it didn't quit there
+# in time, otherwise the app's own status.
 #
 # Where the remote has user systemd, the app runs in its own scope unit, so
 # processes that detach (Kate forks itself into the background) are still
@@ -54,7 +62,10 @@ find_tool() {
 	die 3 "no writable XDG_RUNTIME_DIR ($XDG_RUNTIME_DIR) on the remote; log in there once, or enable lingering (loginctl enable-linger)"
 export XDG_RUNTIME_DIR
 
-waypipe=$(find_tool waypipe) || die 3 "waypipe not found on the remote; install it there"
+waypipe=
+if [ "$backend" != native ]; then
+	waypipe=$(find_tool waypipe) || die 3 "waypipe not found on the remote; install it there"
+fi
 
 # User systemd, if it's reachable (through $XDG_RUNTIME_DIR/systemd).
 sd_opts=
@@ -123,18 +134,42 @@ key=$(printf '%s' "$key" | tr -c 'A-Za-z0-9._-' _)
 case $key in .* | '') key=_$key ;; esac
 say "key=$key"
 
+# What the move check looks for among running processes: the command (as
+# the desktop entry resolved it), or the Flatpak's app ID.
+match_cmd=$1 fp_id=
+if [ "$kind" = flatpak ]; then
+	fp_id=$target match_cmd=
+elif [ "${1##*/}" = flatpak ] && [ "$2" = run ]; then
+	match_cmd=
+	shift_n=0
+	for a; do
+		shift_n=$((shift_n + 1))
+		[ "$shift_n" -le 2 ] && continue
+		case $a in -*) ;; *) fp_id=$a; break ;; esac
+	done
+fi
+
 # --- environment ---------------------------------------------------------
 
-unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
-export QT_QPA_PLATFORM=wayland GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1 \
-	ELECTRON_OZONE_PLATFORM_HINT=wayland XDG_SESSION_TYPE=wayland
-wl_names="QT_QPA_PLATFORM GDK_BACKEND MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT XDG_SESSION_TYPE"
-if [ "$portal" = none ]; then
-	export GTK_USE_PORTAL=0 QT_QPA_PLATFORMTHEME=
-	wl_names="$wl_names GTK_USE_PORTAL QT_QPA_PLATFORMTHEME"
+# Marks the app's processes as tether's, so the move check tells them from
+# a copy opened by hand.
+export TETHER_APP_KEY="$key"
+wl_names=TETHER_APP_KEY
+if [ "$backend" = native ]; then
+	[ -n "$display" ] && export WAYLAND_DISPLAY="$display"
+else
+	unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+	export QT_QPA_PLATFORM=wayland GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1 \
+		ELECTRON_OZONE_PLATFORM_HINT=wayland XDG_SESSION_TYPE=wayland
+	wl_names="$wl_names QT_QPA_PLATFORM GDK_BACKEND MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT XDG_SESSION_TYPE"
+	if [ "$portal" = none ]; then
+		export GTK_USE_PORTAL=0 QT_QPA_PLATFORMTHEME=
+		wl_names="$wl_names GTK_USE_PORTAL QT_QPA_PLATFORMTHEME"
+	fi
 fi
 app_env
-if [ "$dbus" = session ] && [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+if { [ "$dbus" = session ] || [ "$backend" = native ]; } &&
+	[ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
 	export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 fi
 
@@ -164,7 +199,7 @@ fi
 # a daemon of its own rather than dbus-run-session, so an app that detaches
 # keeps it.
 bus_daemon=
-if [ "$dbus" = isolated ]; then
+if [ "$dbus" = isolated ] && [ "$backend" != native ]; then
 	bus_daemon=$(find_tool dbus-daemon) || die 3 "dbus-daemon not found on the remote; install dbus there, or set dbus = \"session\""
 	unset DBUS_SESSION_BUS_ADDRESS
 fi
@@ -173,6 +208,187 @@ fi
 
 inst=$XDG_RUNTIME_DIR/tether-apps
 { mkdir -p "$inst" && chmod 700 "$inst"; } || die 3 "can't create $inst"
+
+# --- move check ----------------------------------------------------------
+#
+# The app has one instance: before starting it, look for one that's open
+# already, and move it here (close it there) if move says so.
+#   - In the registry, launched by tether from another machine (found=other),
+#     or natively by tether on this machine (found=native): its launch script
+#     gets SIGUSR1, quits it, and exits ExitMoved.
+#   - A process of the app's that tether didn't start (found=native): it's
+#     asked to quit the way its kind is.
+#   - For a native launch, a copy that's open on this machine already
+#     (found=here): nothing starts.
+# Unless move is auto or the user confirmed, nothing is closed: the script
+# reports what it found and exits ExitFound. A copy that doesn't quit within
+# quit_timeout is left alone (ExitBusy) unless force is set.
+
+entry_get() { sed -n "s/^$2=//p" "$1" 2>/dev/null | sed -n 1p; }
+env_of() { tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | sed -n 1p; }
+alive() { for p; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
+
+# A registry entry is live while its launch script runs.
+live_entry() {
+	p=$(entry_get "$1" script_pid)
+	[ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+# in_session says whether process $1 is in this session. One whose
+# environment can't be read (it just ended) isn't.
+in_session() {
+	[ "$(env_of "$1" XDG_RUNTIME_DIR)" = "$XDG_RUNTIME_DIR" ]
+}
+
+# base_name strips a path, and the dot and -wrapped that Nix wrappers add.
+base_name() {
+	b=${1##*/}
+	b=${b#.}
+	printf '%s\n' "${b%-wrapped}"
+}
+
+# native_pids prints this user's processes that are the app, in this
+# session (the same runtime directory, as the registry is).
+native_pids() {
+	if [ -n "$fp_id" ]; then
+		fp=$(find_tool flatpak) || return 0
+		"$fp" ps --columns=application,child-pid 2>/dev/null | while read -r a c; do
+			[ "$a" = "$fp_id" ] && [ -n "$c" ] && in_session "$c" && echo "$c"
+		done
+		return 0
+	fi
+	[ -n "$match_cmd" ] || return 0
+	name=$(base_name "$match_cmd")
+	# A JetBrains IDE runs as java, with its home directory in the command.
+	home=
+	exe=$(command -v "$match_cmd" 2>/dev/null) && exe=$(readlink -f "$exe" 2>/dev/null) || exe=
+	d=${exe%/*}
+	[ "${d##*/}" = bin ] && [ -f "${d%/*}/product-info.json" ] && home=${d%/*}
+	ps -ww -u "$(id -u)" -o pid=,args= 2>/dev/null | while read -r p a0 a1 rest; do
+		[ "$p" = "$$" ] && continue
+		b=$(base_name "$a0")
+		case $b in
+		sh | bash | dash | zsh | busybox | python* | perl) b=$(base_name "$a1") ;;
+		esac
+		if [ "$b" = "$name" ]; then
+			in_session "$p" && echo "$p"
+		elif [ -n "$home" ]; then
+			case " $a0 $a1 $rest " in *"$home/"*) in_session "$p" && echo "$p" ;; esac
+		fi
+	done
+}
+
+found='' found_owner='' found_pids='' found_entry=''
+
+# consider_entry sets found= from registry entry $1, if it's live.
+consider_entry() {
+	live_entry "$1" || return 1
+	found_entry=$1
+	found_owner=$(entry_get "$1" owner)
+	found_pids=$(entry_get "$1" app_pid)
+	ours=
+	[ "$(entry_get "$1" owner_id)" = "$owner_id" ] && ours=1
+	if [ "$(entry_get "$1" backend)" = native ]; then
+		# Open on this machine's own display: here, for a native launch
+		# from the same tether; for anyone else, a copy open there.
+		if [ -n "$ours" ] && [ "$backend" = native ]; then found=here; else found=native; fi
+	elif [ -n "$ours" ] && [ "$backend" != native ]; then
+		# Shown on this machine already, left over from an earlier
+		# connection: taken back without asking.
+		found=mine
+	else
+		found=other
+	fi
+}
+
+check_running() {
+	[ -f "$inst/$key" ] && consider_entry "$inst/$key" && return
+	pids=
+	for p in $(native_pids); do
+		# One of tether's, under another key: that instance's entry counts.
+		k=$(env_of "$p" TETHER_APP_KEY)
+		if [ -n "$k" ] && [ -f "$inst/$k" ] && live_entry "$inst/$k"; then
+			consider_entry "$inst/$k" && return
+		fi
+		pids="$pids $p"
+	done
+	if [ -n "$pids" ]; then
+		found_pids=${pids# }
+		if [ "$backend" = native ]; then found=here; else found=native; fi
+	fi
+}
+
+# quit_found asks a copy that tether didn't start to quit, by its kind.
+quit_found() {
+	set -- $found_pids
+	bus=$(env_of "$1" DBUS_SESSION_BUS_ADDRESS)
+	[ -z "$bus" ] && [ -S "$XDG_RUNTIME_DIR/bus" ] && bus=unix:path=$XDG_RUNTIME_DIR/bus
+	if [ "$has_quit" = 1 ]; then
+		(
+			[ -n "$bus" ] && export DBUS_SESSION_BUS_ADDRESS="$bus"
+			quit_cmd
+		) </dev/null >&2 &
+		return
+	fi
+	case $key in
+	org.kde.*)
+		if [ -n "$bus" ] && q=$(find_tool qdbus6 || find_tool qdbus-qt6 || find_tool qdbus); then
+			DBUS_SESSION_BUS_ADDRESS=$bus "$q" "$key" /MainApplication quit >/dev/null 2>&1 </dev/null && return
+		fi
+		;;
+	esac
+	kill -TERM "$@" 2>/dev/null
+}
+
+# take_over closes the copy found, waiting up to quit_timeout for it.
+take_over() {
+	wait_on=$found_pids
+	if [ -n "$found_entry" ]; then
+		sp=$(entry_get "$found_entry" script_pid)
+		printf '%s\n' "$owner" >"$found_entry.$sp.moved_to"
+		kill -USR1 "$sp" 2>/dev/null
+		wait_on="$sp $found_pids"
+	else
+		quit_found
+	fi
+	n=$((quit_timeout * 5))
+	while [ "$n" -gt 0 ] && alive $wait_on; do
+		pause
+		n=$((n - 1))
+	done
+	alive $wait_on || return 0
+	[ -n "$force" ] || die 7 "$key didn't quit within ${quit_timeout}s; it may be asking to save there"
+	if [ -n "$found_entry" ]; then
+		u=$(entry_get "$found_entry" unit)
+		[ -n "$u" ] && sdctl kill --signal=KILL "$u.scope" >/dev/null 2>&1
+	fi
+	kill -KILL $found_pids 2>/dev/null
+	n=50
+	while [ "$n" -gt 0 ] && alive $wait_on; do
+		pause
+		n=$((n - 1))
+	done
+	alive $wait_on && die 7 "$key is still running after being killed"
+	return 0
+}
+
+if [ "$move" != never ]; then
+	check_running
+	case $found in
+	'') ;;
+	mine) take_over ;;
+	*)
+		if [ "$found" != here ] && { [ "$move" = auto ] || [ -n "$confirmed" ]; }; then
+			take_over
+		else
+			say "found=$found"
+			say "found_owner=$found_owner"
+			say "found_pids=$found_pids"
+			exit 6
+		fi
+		;;
+	esac
+fi
 reg=$inst/$key
 pidfile=$inst/$key.$$.pid
 statusfile=$inst/$key.$$.status
@@ -297,7 +513,7 @@ cleanup() {
 	if [ -f "$reg" ] && grep -qx "script_pid=$$" "$reg" 2>/dev/null; then
 		rm -f "$reg"
 	fi
-	rm -f "$reg.$$" "$pidfile" "$pidfile.tmp" "$statusfile" "$eof" "$log"
+	rm -f "$reg.$$" "$reg.$$.moved_to" "$pidfile" "$pidfile.tmp" "$statusfile" "$eof" "$log"
 }
 
 # flatpak_child prints the PID of the sandboxed app that flatpak run
@@ -322,8 +538,9 @@ quit_app() {
 	case $key in
 	org.kde.*)
 		# Only on the app's private bus: on the session bus the name may
-		# belong to a copy on the remote's own desktop.
-		if [ "$dbus" = isolated ] && [ -n "$app_bus" ]; then
+		# belong to a copy on the remote's own desktop. A native app is that
+		# copy.
+		if [ -n "$app_bus" ] && { [ "$dbus" = isolated ] || [ "$backend" = native ]; }; then
 			q=$(find_tool qdbus6 || find_tool qdbus-qt6 || find_tool qdbus) &&
 				DBUS_SESSION_BUS_ADDRESS=$app_bus "$q" "$key" /MainApplication quit >/dev/null 2>&1 </dev/null &&
 				return
@@ -369,10 +586,90 @@ shutdown() {
 		code=0
 		[ -f "$statusfile" ] && code=$(cat "$statusfile")
 	fi
-	[ "$code" = 5 ] && say "moved=1"
+	if [ "$code" = 5 ]; then
+		say "moved=1"
+		[ -f "$reg.$$.moved_to" ] && say "moved_to=$(cat "$reg.$$.moved_to")"
+	fi
 	cleanup
 	exit "$code"
 }
+
+# register writes the app's registry entry, for the move check.
+register() {
+	printf 'script_pid=%s\napp_pid=%s\nowner=%s\nowner_id=%s\nbackend=%s\nunit=%s\nstarted=%s\n' \
+		"$$" "$app_pid" "$owner" "$owner_id" "$backend" "$unit" "$(date +%s)" >"$reg.$$" && mv -f "$reg.$$" "$reg"
+}
+
+# copy_output copies the app's output to the channel, and watches the
+# channel for "stop" and EOF (see "run" below).
+copy_output() {
+	tail -n +1 -f "$log" >&2 2>/dev/null &
+	tail_pid=$!
+	${setsid:+"$setsid"} sh -c 'while IFS= read -r l; do [ "$l" = stop ] && kill -USR2 "$1"; done; : >"$2"; kill -HUP "$1"' \
+		tether-app-watch $$ "$eof" <&3 >/dev/null 2>&1 &
+	watch_pid=$!
+	exec 3<&-
+}
+
+# --- native: run here ----------------------------------------------------
+#
+# An app on this machine's own display (tether's local host): no waypipe and
+# no bus of its own. It's registered, so another machine can take it over,
+# and tracked while this script runs. It doesn't depend on tether: when the
+# channel goes, the script leaves it running. A "stop" line, or another
+# machine taking it, quits it.
+
+# native_end ends the script: leaving the app running, or with code 5 (moved)
+# or patient (stop) set, quitting it first.
+native_end() {
+	trap '' HUP TERM INT USR1 USR2
+	code=$1 patient=$2
+	if [ -n "$code$patient" ] && app_running; then
+		quit_app
+		n=$((quit_timeout * 5))
+		while app_running; do
+			if [ -e "$eof" ]; then
+				[ "$n" -gt 0 ] || break
+				n=$((n - 1))
+			fi
+			pause
+		done
+	fi
+	if [ "$code" = 5 ]; then
+		say "moved=1"
+		[ -f "$reg.$$.moved_to" ] && say "moved_to=$(cat "$reg.$$.moved_to")"
+	fi
+	cleanup
+	exit "${code:-0}"
+}
+
+if [ "$backend" = native ]; then
+	unit='' bus_unit=''
+	if [ -n "$sd_run" ]; then
+		unit=tether-native-$key-$$
+		set -- "$sd_run" --user --scope --quiet --collect $sd_opts --unit="$unit" -- "$@"
+	fi
+	exec 3<&0
+	${setsid:+"$setsid"} "$@" </dev/null >>"$log" 2>&1 &
+	app_pid=$! app_bus=$DBUS_SESSION_BUS_ADDRESS
+	trap '' PIPE
+	trap 'native_end' HUP TERM INT
+	trap 'native_end 5' USR1
+	trap 'native_end "" patient' USR2
+	copy_output
+	register
+	say "pid=$app_pid"
+	scope_pids >/dev/null
+	wait "$app_pid"
+	rc=$?
+	while [ -n "$(app_pids)" ]; do
+		pause
+	done
+	trap '' HUP TERM INT USR1 USR2
+	say "app_exit=$rc"
+	cleanup
+	exit "$rc"
+fi
 
 # --- run -----------------------------------------------------------------
 
@@ -390,21 +687,15 @@ wp=$!
 # the script before it has stopped the app.
 trap '' PIPE
 trap 'shutdown' HUP TERM INT
-trap 'shutdown 5' USR1
+trap 'shutdown 5 patient' USR1
 trap 'shutdown "" patient' USR2
 
 # The app's output goes to a file, not the channel, so the app doesn't die
-# writing to a dead connection; this copies it to the channel while it's up.
-tail -n +1 -f "$log" >&2 2>/dev/null &
-tail_pid=$!
-
-# A "stop" line from tether stops the app, waiting for it; closing the
-# channel (the connection drops, or tether disconnects) stops it with the
-# quit timeout.
-${setsid:+"$setsid"} sh -c 'while IFS= read -r l; do [ "$l" = stop ] && kill -USR2 "$1"; done; : >"$2"; kill -HUP "$1"' \
-	tether-app-watch $$ "$eof" <&3 >/dev/null 2>&1 &
-watch_pid=$!
-exec 3<&-
+# writing to a dead connection; copy_output copies it to the channel while
+# it's up. A "stop" line from tether stops the app, waiting for it; closing
+# the channel (the connection drops, or tether disconnects) stops it with
+# the quit timeout.
+copy_output
 
 if inhibit=$(find_tool systemd-inhibit); then
 	${setsid:+"$setsid"} "$inhibit" --what=sleep:idle --who=tether --why="Showing $key on $owner" --mode=block \
@@ -419,8 +710,7 @@ while [ "$n" -gt 0 ] && ! read_app && kill -0 "$wp" 2>/dev/null; do
 done
 if [ -n "$app_pid" ]; then
 	started=$(date +%s)
-	printf 'script_pid=%s\napp_pid=%s\nowner=%s\nowner_id=%s\nbackend=waypipe\nstarted=%s\n' \
-		"$$" "$app_pid" "$owner" "$owner_id" "$started" >"$reg.$$" && mv -f "$reg.$$" "$reg"
+	register
 	say "pid=$app_pid"
 	scope_pids >/dev/null # look the scope's cgroup up while it's there
 fi

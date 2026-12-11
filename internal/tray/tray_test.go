@@ -281,6 +281,15 @@ func TestChanges(t *testing.T) {
 	if n := Changes(prev, cur); len(n) != 1 || n[0].Summary != "dev: USB device 1-1 failed" || n[0].Body != "device unplugged" {
 		t.Errorf("USB failure = %+v", n)
 	}
+
+	prev = st(api.HostStatus{Name: "dev", State: api.StateUp, Apps: []api.AppStatus{{ID: "work/kate", Name: "kate", Label: "Kate", State: api.AppRunning}}})
+	cur = st(api.HostStatus{Name: "dev", State: api.StateUp, Apps: []api.AppStatus{{ID: "work/kate", Name: "kate", Label: "Kate", State: api.AppElsewhere, Error: "moved to laptop"}}})
+	if n := Changes(prev, cur); len(n) != 1 || n[0].Summary != "Kate: moved to laptop" {
+		t.Errorf("app moved = %+v", n)
+	}
+	if n := Changes(cur, cur); len(n) != 0 {
+		t.Errorf("app still elsewhere = %+v", n)
+	}
 }
 
 func TestConnAlerts(t *testing.T) {
