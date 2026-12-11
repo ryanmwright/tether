@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T13, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T13, T15, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1056,7 +1056,7 @@ can reuse it.
   **Done**: unit tests for listing and choosing the kind, and manual imports
   of Kate, a Flatpak and DataGrip.
 
-**T15. X11 apps (`x11 = true`)**
+**T15. X11 apps (`x11 = true`)** (done; see "Findings from implementation (T15)")
 - Change the remote script to start `xwayland-satellite :N` inside the
   waypipe session, wait for its socket, export `DISPLAY=:N` for the app, and
   kill the satellite when the app exits.
@@ -1774,6 +1774,54 @@ to the old behaviour.
 
 **Not checked**: a Flatpak and DataGrip (neither is in the VM), a desktop
 other than Plasma.
+
+## Findings from implementation (T15, 2026-12-11)
+
+Checked in the Plasma VM: KCalc with `QT_QPA_PLATFORM=xcb` and
+`x11 = true` opened at home as "[Office] KCalc", drawing through X11
+(`DISPLAY=:1`, Xwayland running on the laptop). Closing it from its
+window and `tether app stop` both left nothing on the laptop.
+
+- **It's waypipe's `--xwls`** (see T3): waypipe binds an X display, sets
+  `DISPLAY` for the app, and starts `xwayland-satellite` from `PATH` on the
+  first X connection. The script finds the satellite with `find_tool` (the
+  Nix profile too), puts its directory first on `PATH`, and adds `--xwls`.
+  A missing satellite is exit 3 with a message saying so. That check runs
+  after the resolve mode (resolving the app for its icon doesn't need the
+  satellite) and before the move check (a launch that can't work doesn't
+  take the app from elsewhere). A Flatpak also gets `--socket=x11`. Apps on
+  the `local` host ignore `x11`.
+- **The satellite and Xwayland run in the app's scope**, under waypipe,
+  and end with it. The wrapper's "anything left in the scope" wait and
+  `app_pids` skip them by `comm`: `xwayland-satell`, `.xwayland-satel`
+  (nixpkgs wraps it with `makeBinaryWrapper`) and `Xwayland`. Without
+  that, the launch would never end.
+- `tether app run --x11 HOST -- CMD` (`AppRunParams.X11`) does the same for
+  an ad-hoc command. The TUI form has no field for it.
+- Doctor: `xwayland-satellite` is checked on the remote when an app sets
+  `x11` (fail, with the NixOS option and package names as the fix), and
+  skipped otherwise. A JetBrains IDE with `x11 = true` gets no "on
+  Wayland" warning, and the warning's fix mentions `x11 = true`.
+- NixOS: `tether.remote.waypipe.x11` installs `xwayland-satellite`
+  (nixpkgs' build already puts Xwayland on its `PATH`). It works without
+  `waypipe.enable`, like `keepAwake`.
+- DataGrip without WLToolkit isn't checked (no JetBrains account in the
+  VM).
+
+**A T5 bug found here: an app closed from its own window never ended.**
+With `dbus = "isolated"` (the default), the private bus starts
+`xdg-desktop-portal-gtk`, which connects to the app's display, and waypipe
+0.11 doesn't exit while a connection is open. The script only stopped the
+bus after waypipe exited, so tether kept showing the app as `running` and
+the laptop kept its scopes. T5 only checked stops made through tether, which
+stop the bus first. Now the wrapper inside waypipe stops the bus (its
+`dbus-daemon` and the bus scope) as soon as the app is gone. The fake
+waypipe in the script tests now waits for the bus the same way, so the
+script tests catch a regression.
+
+Also: an app tether stops that has no clean quit (KCalc doesn't own
+`org.kde.kcalc` on D-Bus) ends with SIGTERM, and showed as "exited with
+status 143". A stop that ends with 143 now counts as a clean exit.
 
 ## Findings from implementation (T10, 2026-12-11)
 

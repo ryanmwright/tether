@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ryanmwright/tether/internal/api"
@@ -417,6 +418,7 @@ func appScript(a config.App, w want) waypipe.App {
 		Quit:        a.Quit,
 		QuitTimeout: a.QuitTimeoutOrDefault(),
 		WaypipeArgs: slices.Concat(w.waypipeArgs, a.WaypipeArgs),
+		X11:         a.X11,
 	}
 	switch {
 	case a.Flatpak != "":
@@ -617,6 +619,9 @@ func classifyExit(p *appProc) (state api.AppState, code int, msg string, restart
 	case code == waypipe.ExitBusy && p.out.AppExit == nil:
 		return api.AppElsewhere, code, cmp.Or(p.lastErr, "didn't quit where it's open"), false
 	case p.stopping:
+		if code == 128+int(syscall.SIGTERM) {
+			code = 0 // the SIGTERM a stop ends with, for apps with no clean quit
+		}
 		return api.AppExited, code, "", false
 	case code == 0 && quick:
 		return api.AppFailed, code, handoffMsg, false
@@ -854,6 +859,7 @@ type appRun struct {
 	Command      []string
 	Env          map[string]string
 	DBus         config.DBusMode
+	X11          bool
 	WaypipeArgs  []string
 	// The caller's display, to show the app on; empty to find one.
 	WaylandDisplay, RuntimeDir string
@@ -992,7 +998,7 @@ func (d *Daemon) appLaunch(r appRun) (appLaunch, string, error) {
 		return l, "", errors.New("ad-hoc apps can't run on the local host; list the app in a profile on it")
 	}
 	name := safeName(filepath.Base(r.Command[0]))
-	l.app = config.App{Name: name, Command: r.Command, Env: r.Env, DBus: r.DBus, WaypipeArgs: r.WaypipeArgs}
+	l.app = config.App{Name: name, Command: r.Command, Env: r.Env, DBus: r.DBus, X11: r.X11, WaypipeArgs: r.WaypipeArgs}
 	l.id = r.Host + ":" + name
 	l.move = config.MoveNever // a command run by hand: run it, whatever else runs
 	if h := d.sessions[r.Host]; h != nil {
@@ -1041,7 +1047,7 @@ func (d *Daemon) handleAppRun(ctx context.Context, params json.RawMessage) (any,
 	}
 	id, confirm, err := d.runApp(ctx, appRun{
 		Profile: p.Profile, App: p.App,
-		Host: p.Host, Command: p.Command, Env: p.Env, DBus: config.DBusMode(p.DBus), WaypipeArgs: p.WaypipeArgs,
+		Host: p.Host, Command: p.Command, Env: p.Env, DBus: config.DBusMode(p.DBus), X11: p.X11, WaypipeArgs: p.WaypipeArgs,
 		WaylandDisplay: p.WaylandDisplay, RuntimeDir: p.RuntimeDir, Confirm: p.Confirm, Force: p.Force,
 	})
 	if err != nil {

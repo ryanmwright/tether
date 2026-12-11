@@ -191,6 +191,7 @@ type AppRunParams struct {
 	Command     []string          `json:"command,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
 	DBus        string            `json:"dbus,omitempty"` // "isolated" (default) or "session"
+	X11         bool              `json:"x11,omitempty"`  // run xwayland-satellite for it, for X11 apps
 	WaypipeArgs []string          `json:"waypipe_args,omitempty"`
 
 	// The caller's Wayland display and runtime directory, to show the app

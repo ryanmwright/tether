@@ -11,9 +11,9 @@ import (
 
 // doctorScript reports, as key=value lines, what running apps needs on the
 // remote, without changing anything there: waypipe and its version, the
-// runtime directory, dbus-daemon (for apps with a private bus), user
-// systemd (which tracks apps that detach), and whether an SSH session may
-// keep the machine awake (the inhibitor is taken and let go at once).
+// runtime directory, dbus-daemon (for apps with a private bus),
+// xwayland-satellite (for apps with x11 = true), user systemd (which tracks
+// apps that detach), and whether an SSH session may keep the machine awake (the inhibitor is taken and let go at once).
 const doctorScript = `: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
 if wp=$(find_tool waypipe); then
 	echo "waypipe=$wp"
@@ -22,6 +22,7 @@ fi
 echo "runtime_dir=$XDG_RUNTIME_DIR"
 [ -d "$XDG_RUNTIME_DIR" ] && [ -w "$XDG_RUNTIME_DIR" ] && echo "runtime_dir_ok=yes"
 echo "dbus_daemon=$(find_tool dbus-daemon)"
+echo "xwayland_satellite=$(find_tool xwayland-satellite)"
 if find_tool systemd-run >/dev/null && sc=$(find_tool systemctl); then
 	echo "user_systemd=$("$sc" --user show --property=Version --value 2>/dev/null </dev/null)"
 fi
@@ -44,6 +45,7 @@ type Facts struct {
 	RuntimeDir              string
 	RuntimeDirOK            bool // it exists and is writable
 	DBusDaemon              string
+	XwaylandSatellite       string // for X11 apps
 	UserSystemd             string // its version, if user systemd is reachable
 	Inhibit                 string // systemd-inhibit
 	InhibitOK               bool   // ... and this session may hold the machine awake
@@ -65,6 +67,8 @@ func ParseFacts(out string) Facts {
 			f.RuntimeDirOK = v == "yes"
 		case "dbus_daemon":
 			f.DBusDaemon = v
+		case "xwayland_satellite":
+			f.XwaylandSatellite = v
 		case "user_systemd":
 			f.UserSystemd = v
 		case "inhibit":

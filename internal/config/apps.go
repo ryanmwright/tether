@@ -26,6 +26,11 @@ type App struct {
 	Autostart bool  `toml:"autostart"` // launch when the profile comes up
 	Desktop   *bool `toml:"desktop"`   // show it in launchers; default true (a remote app keeps a hidden entry for its taskbar icon)
 
+	// X11 lets the app draw with X11 too: waypipe runs xwayland-satellite on
+	// the remote and sets DISPLAY (for JetBrains IDEs without WLToolkit and
+	// X11-only apps). Apps on the local host ignore it.
+	X11 bool `toml:"x11"`
+
 	DBus        DBusMode          `toml:"dbus"`   // default DBusIsolated
 	Portal      PortalMode        `toml:"portal"` // default PortalAuto
 	Env         map[string]string `toml:"env"`

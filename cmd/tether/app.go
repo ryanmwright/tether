@@ -35,15 +35,15 @@ func newAppCmd(g *globalFlags) *cobra.Command {
 
 // appRunParams turns the arguments of `app run` into API params: one
 // PROFILE/APP, or HOST and a command.
-func appRunParams(args []string, dbus string, env, waypipeArgs []string) (api.AppRunParams, error) {
+func appRunParams(args []string, dbus string, x11 bool, env, waypipeArgs []string) (api.AppRunParams, error) {
 	var p api.AppRunParams
 	if len(args) == 1 {
 		profile, app, ok := strings.Cut(args[0], "/")
 		if !ok || profile == "" || app == "" {
 			return p, fmt.Errorf("%q: give PROFILE/APP, or HOST -- COMMAND", args[0])
 		}
-		if dbus != "" || len(env) > 0 || len(waypipeArgs) > 0 {
-			return p, errors.New("--dbus, --env and --waypipe-arg are for ad-hoc commands; set a profile's app up in the config")
+		if dbus != "" || x11 || len(env) > 0 || len(waypipeArgs) > 0 {
+			return p, errors.New("--dbus, --x11, --env and --waypipe-arg are for ad-hoc commands; set a profile's app up in the config")
 		}
 		p.Profile, p.App = profile, app
 	} else {
@@ -57,7 +57,7 @@ func appRunParams(args []string, dbus string, env, waypipeArgs []string) (api.Ap
 		if len(command) == 0 {
 			return p, errors.New("no command to run")
 		}
-		p.Host, p.Command, p.DBus, p.WaypipeArgs = args[0], command, dbus, waypipeArgs
+		p.Host, p.Command, p.DBus, p.X11, p.WaypipeArgs = args[0], command, dbus, x11, waypipeArgs
 		for _, kv := range env {
 			k, v, ok := strings.Cut(kv, "=")
 			if !ok || k == "" {
@@ -78,7 +78,7 @@ func appRunParams(args []string, dbus string, env, waypipeArgs []string) (api.Ap
 func newAppRunCmd(g *globalFlags) *cobra.Command {
 	var dbus string
 	var env, waypipeArgs []string
-	var yes, force, notify bool
+	var yes, force, notify, x11 bool
 	cmd := &cobra.Command{
 		Use:   "run (PROFILE/APP | HOST [--] COMMAND [ARG...])",
 		Short: "Run an app from a profile, or a command on a host, with its windows here",
@@ -104,7 +104,7 @@ func newAppRunCmd(g *globalFlags) *cobra.Command {
 					}()
 				}
 			}
-			params, err := appRunParams(args, dbus, env, waypipeArgs)
+			params, err := appRunParams(args, dbus, x11, env, waypipeArgs)
 			if err != nil {
 				return err
 			}
@@ -151,6 +151,7 @@ func newAppRunCmd(g *globalFlags) *cobra.Command {
 	}
 	cmd.Flags().SetInterspersed(false) // the command's own flags are its own
 	cmd.Flags().StringVar(&dbus, "dbus", "", `D-Bus session for the app: "isolated" (default: a private bus) or "session" (the host desktop's)`)
+	cmd.Flags().BoolVar(&x11, "x11", false, "let the command draw with X11 too (xwayland-satellite on the host)")
 	cmd.Flags().StringArrayVar(&env, "env", nil, "set KEY=VALUE in the app's environment (repeatable)")
 	cmd.Flags().StringArrayVar(&waypipeArgs, "waypipe-arg", nil, "extra argument for the remote waypipe server, e.g. --waypipe-arg=--video=hw (repeatable)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "if it's open elsewhere, close it there and open it here without asking")

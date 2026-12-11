@@ -32,6 +32,7 @@ func TestCompatible(t *testing.T) {
 func TestDoctorScript(t *testing.T) {
 	bin := t.TempDir()
 	os.WriteFile(filepath.Join(bin, "waypipe"), []byte("#!/bin/sh\necho 'waypipe 0.11.0'\necho features\n"), 0o755)
+	os.WriteFile(filepath.Join(bin, "xwayland-satellite"), []byte("#!/bin/sh\n"), 0o755)
 	cmd := exec.Command("sh", "-c", findTool+doctorScript)
 	cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "XDG_RUNTIME_DIR=/nonexistent/run"}
 	out, err := cmd.Output()
@@ -44,5 +45,8 @@ func TestDoctorScript(t *testing.T) {
 	}
 	if f.RuntimeDir != "/nonexistent/run" || f.RuntimeDirOK {
 		t.Errorf("runtime dir: %+v", f)
+	}
+	if f.XwaylandSatellite != filepath.Join(bin, "xwayland-satellite") {
+		t.Errorf("xwayland-satellite: %+v", f)
 	}
 }

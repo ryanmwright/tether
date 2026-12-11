@@ -68,6 +68,11 @@ in
 
       package = lib.mkPackageOption pkgs "waypipe" { };
 
+      x11 = lib.mkEnableOption ''
+        X11 apps (`x11 = true` on an app): installs xwayland-satellite, which
+        waypipe runs to give the app an X server
+      '';
+
       keepAwake = {
         enable = lib.mkEnableOption ''
           keeping this machine awake while remote apps run. A polkit rule lets
@@ -153,6 +158,10 @@ in
           cfg.waypipe.package
           pkgs.dbus
         ];
+      })
+
+      (lib.mkIf cfg.waypipe.x11 {
+        environment.systemPackages = [ pkgs.xwayland-satellite ];
       })
 
       (lib.mkIf cfg.waypipe.keepAwake.enable {

@@ -14,6 +14,7 @@
 #   env_names    the names app_env exports, for flatpak --env
 #   desktop_awk  the program in desktop.awk
 #   waypipe_args the waypipe options, quoted for eval
+#   x11          1 to run xwayland-satellite for the app (waypipe --xwls)
 #   backend      waypipe | native (run the app here, on this machine's own display)
 #   move         ask | auto | never: what to do when the app is already open
 #                elsewhere (see "move check" below)
@@ -350,6 +351,16 @@ if [ -n "$resolve" ]; then
 	exit 0
 fi
 
+# An X11 app gets an X server: waypipe --xwls runs xwayland-satellite, which
+# it looks for on PATH. Checked before the move check, so an app isn't taken
+# from elsewhere for a launch that can't work.
+if [ -n "$x11" ]; then
+	xwls=$(find_tool xwayland-satellite) ||
+		die 3 "xwayland-satellite not found on the remote; install it there, or drop x11 = true"
+	PATH=${xwls%/*}:$PATH
+	waypipe_args="$waypipe_args --xwls"
+fi
+
 # What the move check looks for among running processes: the command (as
 # the desktop entry resolved it), or the Flatpak's app ID.
 match_cmd=$1 fp_id=
@@ -407,7 +418,7 @@ if [ -n "$is_flatpak" ]; then
 		eval "v=\${$n}"
 		set -- "--env=$n=$v" "$@"
 	done
-	set -- "$flatpak" run --socket=wayland "$@"
+	set -- "$flatpak" run --socket=wayland ${x11:+--socket=x11} "$@"
 fi
 
 # An isolated app gets a bus of its own. It's started inside waypipe, so
@@ -618,9 +629,10 @@ if [ -n "$sd_run" ]; then
 fi
 
 # wrap runs inside waypipe: it starts the app's bus if it's isolated, then
-# the app, writes their PIDs and the bus address, and records the app's exit
-# status, which waypipe doesn't pass on.
-wrap='pidfile=$1 statusfile=$2 bus_daemon=$3 sd_run=$4 bus_unit=$5 scoped=$6; shift 6
+# the app, writes their PIDs and the bus address, records the app's exit
+# status, which waypipe doesn't pass on, and stops the bus once the app is
+# gone.
+wrap='pidfile=$1 statusfile=$2 bus_daemon=$3 sd_run=$4 sd_ctl=$5 bus_unit=$6 scoped=$7; shift 7
 start_bus() {
 	if [ -n "$bus_unit" ]; then
 		"$sd_run" --user --scope --quiet --collect --unit="$bus_unit" -- \
@@ -644,7 +656,9 @@ while :; do wait "$pid"; rc=$?; kill -0 "$pid" 2>/dev/null || break; done
 echo "$rc" >"$statusfile"
 # In a scope, an app that detached (Kate forks into the background) is
 # still there: stay while it is, since waypipe ends its display when this
-# exits. Only builtins while looking, or they would count.
+# exits. waypipe and its X server (--xwls: xwayland-satellite, maybe
+# Nix-wrapped, which runs Xwayland) do not count: they end with waypipe.
+# Only builtins while looking, or they would count.
 if [ -n "$scoped" ]; then
 	procs=
 	cg=$(sed -n "s/^0:://p" /proc/self/cgroup)
@@ -657,12 +671,16 @@ if [ -n "$scoped" ]; then
 			[ "$p" = "$$" ] && continue
 			c=
 			[ -r "/proc/$p/comm" ] && IFS= read -r c <"/proc/$p/comm"
-			[ "$c" = waypipe ] || { left=1; break; }
+			case $c in waypipe | xwayland-satell | .xwayland-satel | Xwayland) ;; *) left=1; break ;; esac
 		done <"$procs"
 		[ -n "$left" ] || break
 		sleep 0.2 2>/dev/null || sleep 1
 	done
 fi
+# The app is gone, so its bus goes too: services the bus started (the portal)
+# keep connections to the display open, and waypipe waits for those.
+[ -z "$bus_pid" ] || kill -TERM "$bus_pid" 2>/dev/null
+[ -z "$bus_unit" ] || "$sd_ctl" --user kill "$bus_unit.scope" </dev/null >/dev/null 2>&1
 exit "$rc"'
 
 setsid=$(find_tool setsid) || setsid=
@@ -685,11 +703,14 @@ scope_pids() {
 	done
 }
 
-# app_pids prints what's in the scope besides waypipe: the app, including
-# processes that detached from it.
+# app_pids prints what's in the scope besides waypipe and its X server:
+# the app, including processes that detached from it.
 app_pids() {
 	for p in $(scope_pids); do
-		[ "$(cat "/proc/$p/comm" 2>/dev/null)" = waypipe ] || echo "$p"
+		case $(cat "/proc/$p/comm" 2>/dev/null) in
+		waypipe | xwayland-satell | .xwayland-satel | Xwayland) ;;
+		*) echo "$p" ;;
+		esac
 	done
 }
 
@@ -886,7 +907,7 @@ fi
 
 # --- run -----------------------------------------------------------------
 
-set -- sh -c "$wrap" tether-app-run "$pidfile" "$statusfile" "$bus_daemon" "$sd_run" "$bus_unit" "$unit" "$@"
+set -- sh -c "$wrap" tether-app-run "$pidfile" "$statusfile" "$bus_daemon" "$sd_run" "${sd_ctl:-}" "$bus_unit" "$unit" "$@"
 eval "set -- \"\$waypipe\" $waypipe_args --socket \"\$socket\" server -- \"\$@\""
 if [ -n "$unit" ]; then
 	set -- "$sd_run" --user --scope --quiet --collect $sd_opts --unit="$unit" -- "$@"

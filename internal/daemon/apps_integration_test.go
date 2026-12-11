@@ -473,3 +473,21 @@ func TestAppRunBadRequests(t *testing.T) {
 		}
 	}
 }
+
+// TestAppX11: x11 = true runs the remote waypipe with --xwls, once
+// xwayland-satellite is there.
+func TestAppX11(t *testing.T) {
+	h := startWithApps(t, fakeAppTOML+"x11 = true\n")
+	if _, err := h.run(t, api.AppRunParams{Profile: "work", App: "fake"}); err == nil || !strings.Contains(err.Error(), "xwayland-satellite not found") {
+		t.Fatalf("without xwayland-satellite: %v", err)
+	}
+	os.Chmod(h.remoteFile(t, "bin/xwayland-satellite", "#!/bin/sh\n"), 0o755)
+	if _, err := h.run(t, api.AppRunParams{Profile: "work", App: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	h.waitApp(t, "work/fake", api.AppRunning)
+	servers := h.fake.Of(waypipetest.KindServer)
+	if len(servers) != 1 || !slices.Contains(servers[0].Args, "--xwls") {
+		t.Errorf("waypipe servers: %+v", servers)
+	}
+}

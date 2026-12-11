@@ -120,13 +120,33 @@ type env struct {
 
 const fakeWaypipe = `#!/bin/sh
 { printf waypipe; for a; do [ "$a" = -- ] && break; printf " %s" "$a"; done; echo; } >>"$FAKE_LOG"
-while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+sat=
+while [ $# -gt 0 ] && [ "$1" != -- ]; do
+	# --xwls: run xwayland-satellite, from PATH, as the real one does
+	[ "$1" = --xwls ] && { xwayland-satellite & sat=$!; }
+	shift
+done
 shift
-trap 'echo "waypipe TERM" >>"$FAKE_LOG"; exit 143' TERM
+trap 'echo "waypipe TERM" >>"$FAKE_LOG"; [ -z "$sat" ] || kill $sat; exit 143' TERM
 "$@" &
 child=$!
 while :; do wait $child; kill -0 $child 2>/dev/null || break; done
+# Services of the app's bus (the portal) keep connections to the display
+# open, and the real waypipe waits for them.
+while [ -f "$FAKE_DIR/bus.pid" ] && kill -0 "$(cat "$FAKE_DIR/bus.pid")" 2>/dev/null; do sleep 0.1; done
+[ -z "$sat" ] || kill $sat
 exit 0
+`
+
+// fakeSatellite stands in for xwayland-satellite: it logs that it ran and
+// waits, with no processes of its own (they would count as the app's in a
+// scope), until it's killed.
+const fakeSatellite = `#!/bin/sh
+echo "satellite start" >>"$FAKE_LOG"
+f=$FAKE_DIR/satellite.$$
+mkfifo "$f" && exec 3<>"$f"
+rm -f "$f"
+read -r x <&3
 `
 
 // fakeApp logs its args and environment, quits (slowly) on SIGTERM unless
@@ -556,6 +576,26 @@ func TestScriptUserSystemd(t *testing.T) {
 			}
 			e.busGone(t)
 		})
+		// xwayland-satellite runs in the app's scope, under waypipe, until
+		// waypipe ends: it mustn't count as the app still running.
+		t.Run(name+"/x11 app ends", func(t *testing.T) {
+			e := newSDEnv(t)
+			e.write("xwayland-satellite", fakeSatellite)
+			x11 := app
+			x11.X11 = true
+			s := e.start(x11, "FAKE_RUN_FOR=10")
+			s.waitFor(t, "pid=")
+			begin := time.Now()
+			if code := s.wait(t); code != 0 {
+				t.Errorf("exit = %d", code)
+			}
+			if d := time.Since(begin); d > 8*time.Second {
+				t.Errorf("the script took %v to end with the app", d)
+			}
+			if got := e.logLines(); !slices.Contains(got, "satellite start") {
+				t.Errorf("no satellite: %q", got)
+			}
+		})
 	}
 }
 
@@ -672,6 +712,49 @@ func TestScriptFlatpak(t *testing.T) {
 			if !strings.Contains(run, want) {
 				t.Errorf("flatpak call %q lacks %q", run, want)
 			}
+		}
+	})
+}
+
+// TestScriptX11: x11 runs waypipe with --xwls, with xwayland-satellite on
+// PATH even where only find_tool finds it, and gives a Flatpak the X11
+// socket. Without xwayland-satellite, the launch fails as a missing tool.
+func TestScriptX11(t *testing.T) {
+	forEachShell(t, func(t *testing.T, e *env) {
+		if code := e.start(App{Kind: KindCommand, Argv: []string{"fake-app"}, X11: true}).wait(t); code != ExitMissing {
+			t.Errorf("no xwayland-satellite: exit = %d, want %d", code, ExitMissing)
+		}
+
+		// In the Nix profile, which a non-interactive session may not
+		// have on PATH.
+		nixBin := filepath.Join(e.dir, "home", ".nix-profile", "bin")
+		os.MkdirAll(nixBin, 0o755)
+		os.WriteFile(filepath.Join(nixBin, "xwayland-satellite"), []byte(fakeSatellite), 0o755)
+		os.Remove(e.log)
+		s := e.start(App{Kind: KindCommand, Argv: []string{"fake-app"}, X11: true, WaypipeArgs: []string{"--compress=lz4"}})
+		s.waitFor(t, "pid=")
+		s.stdin.Close()
+		s.wait(t)
+		got := e.logLines()
+		if !slices.Contains(got, "waypipe --compress=lz4 --xwls --socket "+filepath.Join(e.run, "tether-waypipe-test.sock")+" server") {
+			t.Errorf("waypipe wasn't run with --xwls: %q", got)
+		}
+		if !slices.Contains(got, "satellite start") {
+			t.Errorf("waypipe couldn't run xwayland-satellite from PATH: %q", got)
+		}
+
+		os.Remove(e.log)
+		s = e.start(App{Kind: KindFlatpak, Target: "org.example.App", X11: true})
+		s.waitFor(t, "pid=")
+		s.stdin.Close()
+		s.wait(t)
+		if got := e.logLines(); !slices.ContainsFunc(got, func(l string) bool { return strings.HasPrefix(l, "flatpak run --socket=wayland --socket=x11 ") }) {
+			t.Errorf("flatpak without the X11 socket: %q", got)
+		}
+
+		// Native apps use this machine's own X server, if any.
+		if strings.Contains(App{Kind: KindCommand, Argv: []string{"x"}, X11: true, Native: true}.Script(), "x11='1'") {
+			t.Error("x11 set for a native app")
 		}
 	})
 }

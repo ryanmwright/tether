@@ -75,6 +75,12 @@ let
     };
   };
   awakeNoUsers = remote { waypipe.keepAwake.enable = true; };
+  x11 = remote {
+    waypipe = {
+      enable = true;
+      x11 = true;
+    };
+  };
 
   checks = [
     {
@@ -114,6 +120,10 @@ let
     {
       ok = failed awakeNoUsers != [ ];
       msg = "remote: keepAwake without users should fail an assertion";
+    }
+    {
+      ok = hasPkg x11 pkgs.xwayland-satellite && !hasPkg apps pkgs.xwayland-satellite;
+      msg = "remote: waypipe.x11 should install xwayland-satellite, and only it";
     }
   ];
   bad = lib.filter (c: !c.ok) checks;

@@ -53,6 +53,9 @@ type App struct {
 	Quit        []string
 	QuitTimeout time.Duration
 	WaypipeArgs []string // the defaults, then the app's own
+	// X11 runs xwayland-satellite in the app's waypipe session (waypipe --xwls),
+	// so it can draw with X11 too. Not for Native.
+	X11 bool
 
 	// Native runs the app on the machine the script runs on, on its own
 	// display (Display, if set), with no waypipe: for tether's local host.
@@ -118,6 +121,7 @@ func (a App) Script() string {
 		dbus = "isolated"
 	}
 	set("dbus", dbus)
+	set("x11", flag(a.X11 && !a.Native))
 	portal := "auto"
 	if a.NoPortal {
 		portal = "none"

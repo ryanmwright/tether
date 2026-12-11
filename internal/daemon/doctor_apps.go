@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/ryanmwright/tether/internal/api"
 	"github.com/ryanmwright/tether/internal/config"
@@ -28,6 +30,23 @@ func (dr *doctor) isolated() bool {
 		}
 	}
 	return false
+}
+
+// x11 lists the host's apps that draw with X11 too.
+func (dr *doctor) x11() []string {
+	var ids []string
+	for _, a := range dr.apps {
+		if a.app.X11 {
+			ids = append(ids, a.id)
+		}
+	}
+	for _, a := range dr.adhocApps {
+		if a.X11 {
+			ids = append(ids, dr.host+":"+a.Name)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // checkLocalApps checks what showing the host's apps here needs: waypipe,
@@ -117,6 +136,17 @@ func (dr *doctor) checkRemoteApps(ctx context.Context, m *openssh.Master) {
 		dr.add("remote", "dbus-daemon", api.CheckOK, f.DBusDaemon+", for apps' private buses", "")
 	}
 
+	switch x11 := dr.x11(); {
+	case len(x11) == 0:
+		dr.add("remote", "xwayland-satellite", api.CheckSkip, "no app has x11 = true", "")
+	case f.XwaylandSatellite == "":
+		dr.add("remote", "xwayland-satellite", api.CheckFail,
+			"xwayland-satellite not found on "+dr.host+"; "+strings.Join(x11, ", ")+" set x11 = true and need it",
+			"install it there (NixOS: tether.remote.waypipe.x11; Fedora, Arch: the xwayland-satellite package)")
+	default:
+		dr.add("remote", "xwayland-satellite", api.CheckOK, f.XwaylandSatellite+", for X11 apps", "")
+	}
+
 	if f.UserSystemd == "" {
 		dr.add("remote", "user systemd", api.CheckWarn,
 			"no user systemd reachable on "+dr.host+": an app that detaches (Kate does) isn't tracked, and is only stopped with its display",
@@ -166,10 +196,10 @@ func (dr *doctor) checkApps(ctx context.Context, m *openssh.Master) {
 			}
 			dr.add("apps", name, api.CheckOK, detail, "")
 		}
-		if code == 0 && !dr.local && out.JetBrains != "" && !out.Wayland {
+		if code == 0 && !dr.local && out.JetBrains != "" && !out.Wayland && !a.app.X11 {
 			dr.add("apps", name+" on Wayland", api.CheckWarn,
 				"the JetBrains IDE in "+out.JetBrains+" draws with X11, which waypipe doesn't carry: it won't open",
-				"on "+dr.host+", add -Dawt.toolkit.name=WLToolkit in the IDE's Help → Edit Custom VM Options (it lasts through Toolbox updates)")
+				"on "+dr.host+", add -Dawt.toolkit.name=WLToolkit in the IDE's Help → Edit Custom VM Options (it lasts through Toolbox updates), or set x11 = true on the app")
 		}
 	}
 }

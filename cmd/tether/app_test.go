@@ -23,7 +23,8 @@ func TestAppRunArgs(t *testing.T) {
 		dbus, _ := cmd.Flags().GetString("dbus")
 		env, _ := cmd.Flags().GetStringArray("env")
 		wa, _ := cmd.Flags().GetStringArray("waypipe-arg")
-		return appRunParams(cmd.Flags().Args(), dbus, env, wa)
+		x11, _ := cmd.Flags().GetBool("x11")
+		return appRunParams(cmd.Flags().Args(), dbus, x11, env, wa)
 	}
 
 	p, err := parse("office/kate")
@@ -40,7 +41,10 @@ func TestAppRunArgs(t *testing.T) {
 			t.Errorf("%q = %+v, %v", args, p, err)
 		}
 	}
-	for _, args := range [][]string{{"kate"}, {"office/"}, {"--env=A=1", "office/kate"}, {"--env=A", "devbox", "x"}, {"devbox", "--"}, {"office/kate", "--env=A=1"}} {
+	if p, err := parse("--x11", "devbox", "xeyes"); err != nil || !p.X11 {
+		t.Errorf("--x11 = %+v, %v", p, err)
+	}
+	for _, args := range [][]string{{"kate"}, {"office/"}, {"--x11", "office/kate"}, {"--env=A=1", "office/kate"}, {"--env=A", "devbox", "x"}, {"devbox", "--"}, {"office/kate", "--env=A=1"}} {
 		if _, err := parse(args...); err == nil {
 			t.Errorf("%q: no error", args)
 		}

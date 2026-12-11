@@ -128,3 +128,39 @@ app_id = "jetbrains-idea"
 		t.Errorf("with WLToolkit set: %+v", c)
 	}
 }
+
+// TestDoctorX11: an app with x11 = true needs xwayland-satellite on the
+// remote, and a JetBrains IDE with it isn't warned about drawing with X11.
+func TestDoctorX11(t *testing.T) {
+	if c := findCheck(startWithApps(t, fakeAppTOML).doctor(t), "xwayland-satellite"); c.Status != api.CheckSkip {
+		t.Errorf("without x11 apps: %+v", c)
+	}
+
+	ide := t.TempDir()
+	launcher := filepath.Join(ide, "bin", "idea.sh")
+	os.MkdirAll(filepath.Dir(launcher), 0o755)
+	os.WriteFile(launcher, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	os.WriteFile(filepath.Join(ide, "product-info.json"), []byte(`{"name": "IntelliJ IDEA", "dataDirectoryName": "IntelliJIdea2026.3"}`), 0o644)
+	h := startWithApps(t, `
+[profiles.work]
+host = "dev"
+[[profiles.work.apps]]
+name = "idea"
+command = ["`+launcher+`"]
+app_id = "jetbrains-idea"
+x11 = true
+`)
+	res := h.doctor(t)
+	if c := wantCheck(t, res, "xwayland-satellite", api.CheckFail, "not found on dev", "work/idea"); !strings.Contains(c.Fix, "tether.remote.waypipe.x11") {
+		t.Errorf("fix: %q", c.Fix)
+	}
+	// Resolving the app doesn't need it.
+	wantCheck(t, res, "work/idea", api.CheckOK)
+	if c := findCheck(res, "work/idea on Wayland"); c.Status != "missing" {
+		t.Errorf("an x11 IDE warned about X11: %+v", c)
+	}
+
+	sat := h.remoteFile(t, "bin/xwayland-satellite", "#!/bin/sh\n")
+	os.Chmod(sat, 0o755)
+	wantCheck(t, h.doctor(t), "xwayland-satellite", api.CheckOK, sat)
+}
