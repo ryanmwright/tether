@@ -3,6 +3,8 @@ package tray
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"image/png"
 	"os/exec"
@@ -699,5 +701,81 @@ func TestGPGStandbyMenu(t *testing.T) {
 	tr.claimed["dev"] = time.Now()
 	if !tr.justClaimed(back) || tr.justClaimed(n[0]) {
 		t.Error("claim from the tray not suppressed, or the takeover notice was")
+	}
+}
+
+// TestNotifierAsk: Ask's answer is yes only for its button; dismissing it,
+// or running out of time, is no.
+func TestNotifierAsk(t *testing.T) {
+	privateBus(t)
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fake := &fakeNotifications{}
+	conn.Export(fake, "/org/freedesktop/Notifications", "org.freedesktop.Notifications")
+	if reply, err := conn.RequestName("org.freedesktop.Notifications", dbus.NameFlagDoNotQueue); err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("claiming the notification service: %v %v", reply, err)
+	}
+	n, err := NewNotifier(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	ask := func(key string, answer func(id uint32)) (bool, error) {
+		type result struct {
+			ok  bool
+			err error
+		}
+		done := make(chan result, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		fake.mu.Lock()
+		before := len(fake.calls)
+		fake.mu.Unlock()
+		go func() {
+			ok, err := n.Ask(ctx, Notice{Key: key, Summary: "Kate is open on office", Button: "Move it here"})
+			done <- result{ok, err}
+		}()
+		for {
+			fake.mu.Lock()
+			shown := len(fake.calls) > before
+			fake.mu.Unlock()
+			if shown {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond) // let Ask take the ID
+		if answer != nil {
+			fake.mu.Lock()
+			answer(uint32(len(fake.calls)))
+			fake.mu.Unlock()
+		}
+		r := <-done
+		return r.ok, r.err
+	}
+	emit := func(member string, body ...any) {
+		if err := conn.Emit("/org/freedesktop/Notifications", "org.freedesktop.Notifications."+member, body...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if ok, err := ask("a", func(id uint32) { emit("ActionInvoked", id, notificationAction) }); !ok || err != nil {
+		t.Errorf("clicking the button: %v, %v", ok, err)
+	}
+	if !slices.Equal(fake.calls[0].actions, []string{notificationAction, "Move it here"}) {
+		t.Errorf("actions %q", fake.calls[0].actions)
+	}
+	if ok, err := ask("b", func(id uint32) { emit("ActionInvoked", id, "default") }); ok || err != nil {
+		t.Errorf("clicking the notice itself: %v, %v", ok, err)
+	}
+	if ok, err := ask("c", func(id uint32) { emit("NotificationClosed", id, uint32(2)) }); ok || err != nil {
+		t.Errorf("dismissing it: %v, %v", ok, err)
+	}
+	if ok, err := ask("d", nil); ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("no answer: %v, %v", ok, err)
 	}
 }

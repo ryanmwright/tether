@@ -273,6 +273,7 @@ func (d *Daemon) reload() error {
 	}
 	d.applyConfig(cfg)
 	d.sweepEntries()
+	d.writeEntries()
 	d.mu.Unlock()
 	d.log.Info("config loaded", "hosts", len(cfg.Hosts), "profiles", len(cfg.Profiles))
 	d.notify()
@@ -387,7 +388,16 @@ func (d *Daemon) recompute() {
 			forwards: map[string]wantForward{}, mounts: map[string]wantMount{}, usb: map[string]wantUSB{},
 			authKeys: map[string]wantAuthKey{}, apps: map[string]wantApp{},
 			waypipe: d.cfg.Defaults.Waypipe, waypipeArgs: d.cfg.Defaults.WaypipeArgs, title: host.DisplayName,
-			desktopEntries: d.cfg.Defaults.DesktopEntries}
+			desktopEntries: d.cfg.Defaults.DesktopEntries, entries: map[string]wantApp{}}
+		for pname, p := range d.cfg.Profiles {
+			if p.Host == name && d.cfg.Defaults.DesktopEntries {
+				for _, a := range p.Apps {
+					if wantsEntry(host.Local, a) {
+						w.entries[a.ID(pname)] = wantApp{app: a, profile: pname}
+					}
+				}
+			}
+		}
 		wanted := d.upHosts[name]
 		for _, pname := range slices.Sorted(maps.Keys(d.active)) {
 			p := d.cfg.Profiles[pname]

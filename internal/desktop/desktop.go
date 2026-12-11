@@ -25,6 +25,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ryanmwright/tether/internal/waypipe"
 )
 
 // Prefix starts the name of every entry tether writes.
@@ -171,6 +173,29 @@ func (d Dirs) writeOne(e Entry) (created bool, err error) {
 	}
 	created = errors.Is(err, fs.ErrNotExist)
 	return created, writeAtomic(path, content, 0o644)
+}
+
+// Read reads back entry id as written: its Name, Icon, StartupWMClass and
+// NoDisplay, and its Aliases (from the alias entries). ok is false when
+// there's no such entry.
+func (d Dirs) Read(id string) (e Entry, ok bool) {
+	e.ID = id
+	data, err := os.ReadFile(filepath.Join(d.Applications, id+".desktop"))
+	if err != nil {
+		return e, false
+	}
+	pe := waypipe.ParseDesktopEntry(string(data))
+	e.Name, e.Icon, e.StartupWMClass, e.NoDisplay = pe.Name, pe.Icon, pe.StartupWMClass, pe.NoDisplay
+	files, _ := filepath.Glob(filepath.Join(d.Applications, id+aliasSep+"*.desktop"))
+	slices.Sort(files)
+	for _, f := range files {
+		if data, err := os.ReadFile(f); err == nil {
+			if c := waypipe.ParseDesktopEntry(string(data)).StartupWMClass; c != "" {
+				e.Aliases = append(e.Aliases, c)
+			}
+		}
+	}
+	return e, true
 }
 
 // Remove removes entry id and its aliases, if they're there.

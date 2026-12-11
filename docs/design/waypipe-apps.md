@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T8, T13, T16 and T18 are done (the minimum useful slice, and doctor), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T9, T13, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -714,15 +714,18 @@ session loop.
 
 New package `internal/desktop`:
 
-- For each catalog app in an **active** profile, write
+- For each catalog app in **any** profile, up or down (decided in T9;
+  the profile comes up when the entry is clicked, and pins on the taskbar
+  keep working), write
   `$XDG_DATA_HOME/applications/tether-<profile>-<name>.desktop` with:
-  - `Name=<label> (<host display name>)`
-  - `Exec=tether app run <profile>/<name>`
+  - `Name=<label> (<host display name>)`, or `<label> (here)` on the
+    `local` host
+  - `Exec=tether app run --notify <profile>/<name>`
   - `Icon=<icon>` and `StartupWMClass=<app_id>` (see "Taskbar icons")
   - `Categories=Network;RemoteAccess;`
-  - `NoDisplay=true` unless `desktop = true`
-- Remove the entry when the profile goes down. On daemon start, sweep
-  `tether-*.desktop` files that no longer match anything.
+  - `NoDisplay=true` when `desktop = false` (the default is shown)
+- Remove the entry when the app leaves the config. Every config load
+  sweeps `tether-*.desktop` files that no longer match anything.
 - Run `update-desktop-database` / `kbuildsycoca6` if available. KDE picks up
   changes on its own, so this is optional.
 - These files are the only thing written to the home PC outside tether's
@@ -1014,10 +1017,11 @@ can reuse it.
   - Manually: Kate, a Flatpak and DataGrip show their own icons in the
     Plasma taskbar, not the Wayland icon.
 
-**T9. Launcher entries**
+**T9. Launcher entries** (done; see "Findings from implementation (T9)")
 - Builds on T16. Apps with `desktop = true` get a visible entry (no
-  `NoDisplay`), and entries are written and removed as profiles go up and
-  down. Respect `defaults.desktop_entries`.
+  `NoDisplay`). Entries exist for every app in the config, its profile up
+  or not (changed in T9: they were to follow profiles up and down).
+  Respect `defaults.desktop_entries`.
 - **Deps**: T16. **Done**: the entry shows up in the KDE launcher with the
   right icon and launches the app.
 
@@ -1527,10 +1531,10 @@ That's one round trip and one place where the registry key is worked out
 
 **Not done here**
 
-- Launcher entries for `local` apps (`Name=<label>`, no host suffix):
-  they belong with the rest of the launcher work in T16.
-- The tray dialog and TUI confirm box for the question: T9/T10, which
-  don't exist yet. Both get `AppResult.Confirm`.
+- Launcher entries for `local` apps: done in T9, as `<label> (here)`.
+- The TUI confirm box and the tray's question: T10/T11, which
+  don't exist yet. Both get `AppResult.Confirm`. (Launcher entries ask
+  through a notification since T9.)
 - DataGrip by hand, and a Flatpak move (Flatpak isn't in the VM).
 
 ## Findings from implementation (T16, 2026-12-11)
@@ -1593,7 +1597,8 @@ also makes Kate's D-Bus quit work without `app_id`.
   the app ends. `Exec` runs `tether` by name if it's on PATH (so upgrades
   don't break it), else the daemon binary's path. All entries are
   `NoDisplay` for now; T9 makes the launcher ones visible. Apps on the
-  `local` host get none, since they're installed locally.
+  `local` host get none, since they're installed locally (T9 changes
+  that: see its findings).
 - Every config load sweeps `tether-*.desktop` entries for apps no longer
   in any profile and for ad-hoc apps not running. With
   `defaults.desktop_entries = false` it sweeps them all and writes none.
@@ -1714,6 +1719,61 @@ WLToolkit check against a real IDE.
 - **Not done**: the lid switch (`HandleLidSwitch`). T0 couldn't say
   whether it matters without hardware. `xwayland-satellite` comes with
   T15.
+
+## Findings from implementation (T9, 2026-12-11)
+
+Checked in the Plasma VM: with the `office` profile down, Kate, KCalc,
+Calculator, Clocks and Text Editor showed in the launcher as
+"… (Office)". Clicking "Text Editor (Office)" brought the profile up,
+opened gedit, and the taskbar showed gedit's own icon. With Kate open on
+the laptop, clicking "kate (Office)" showed the move question as a
+notification. "Move it here" moved Kate home, and dismissing it left Kate
+on the laptop.
+
+**Entries exist whether the profile is up or not** (the user's call). The
+design had them follow profiles up and down, but `tether app run` brings
+a profile up anyway, and an entry that comes and goes breaks a taskbar
+pin. `desktop = false` hides an app's entry (a remote app keeps it
+hidden, for its taskbar icon), and `defaults.desktop_entries = false`
+turns them all off, as before.
+
+- **Two steps.** Every config load writes each app's entry from what's
+  known here: name, `Exec`, `NoDisplay`, and the app_id, aliases and
+  icon from the entry as last written (`desktop.Dirs.Read`), or the icon
+  cache, or `app_id`/`icon` from the config. An app never seen before
+  starts with no `StartupWMClass` and maybe no icon (Kate and Clocks in
+  the VM, until the first connection). Then **each connection** resolves
+  every app on the host once, in the background, and fills them in.
+  That's one round trip per app (about 0.2s each in the VM), and it also
+  picks up a changed icon after an update. A launch still resolves its
+  own app first, as in T16.
+- The entries the host can tell about are only refreshed when it's
+  connected for some reason; nothing connects just for that.
+- **Two machines with the same app** get separate entries ("Kate (dev1)",
+  "Kate (dev2)"), and window titles say which is which. But both claim
+  `StartupWMClass=org.kde.kate`, so the taskbar groups their windows
+  together and names the group after one of them. Telling them apart
+  there would mean changing the app_id on the way through, which waypipe
+  can't do. Two profiles on one host with the same app need a `label`
+  to tell their entries apart.
+
+**Local apps** get an entry too, shown by default (the user's call), named
+`<label> (here)`. Its icon is the local theme's (or the file the
+resolve found). It has no `StartupWMClass`, so the app's own entry keeps
+the taskbar match. Clicking it goes through tether, which can take the app
+back from another machine. With `desktop = false` it gets no entry.
+
+**Asking from a launcher.** A launcher has no terminal, so `tether app run`
+would just fail when the app is open elsewhere. Entries now run
+`tether app run --notify …`. With `--notify` the move question is a
+notification with a "Move it here" button (waits up to 2 minutes; clicking
+the notification itself or dismissing it is no), and a failure is a
+notification too ("Couldn't run office/kate"). Saying no reports nothing.
+This is `tray.Notifier.Ask`. Without a notification service it falls back
+to the old behaviour.
+
+**Not checked**: a Flatpak and DataGrip (neither is in the VM), a desktop
+other than Plasma.
 
 ## T0 results (partial, 2026-12-11)
 

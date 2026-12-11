@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -214,8 +215,9 @@ type Notifier struct {
 	conn *dbus.Conn
 
 	mu      sync.Mutex
-	ids     map[string]uint32  // last notification per key, to replace it
-	actions map[uint32]*Action // what each notification's button does
+	ids     map[string]uint32    // last notification per key, to replace it
+	actions map[uint32]*Action   // what each notification's button does
+	answers map[uint32]chan bool // Ask's notifications: whether the button was clicked
 }
 
 const (
@@ -231,7 +233,7 @@ func NewNotifier(onAction func(*Action)) (*Notifier, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Notifier{conn: conn, ids: map[string]uint32{}, actions: map[uint32]*Action{}}
+	n := &Notifier{conn: conn, ids: map[string]uint32{}, actions: map[uint32]*Action{}, answers: map[uint32]chan bool{}}
 	if err := conn.AddMatchSignal(dbus.WithMatchInterface(notifications), dbus.WithMatchObjectPath(notificationsPath)); err == nil {
 		signals := make(chan *dbus.Signal, 16)
 		conn.Signal(signals)
@@ -251,6 +253,17 @@ func (n *Notifier) signal(sig *dbus.Signal, onAction func(*Action)) {
 	id, _ := sig.Body[0].(uint32)
 	n.mu.Lock()
 	a := n.actions[id]
+	if ch := n.answers[id]; ch != nil {
+		switch sig.Name {
+		case notifications + ".ActionInvoked":
+			key, _ := sig.Body[len(sig.Body)-1].(string)
+			ch <- key == notificationAction
+			delete(n.answers, id)
+		case notifications + ".NotificationClosed":
+			ch <- false
+			delete(n.answers, id)
+		}
+	}
 	switch sig.Name {
 	case notifications + ".ActionInvoked":
 	case notifications + ".NotificationClosed":
@@ -298,6 +311,43 @@ func (n *Notifier) Show(notice Notice) error {
 	}
 	n.mu.Unlock()
 	return nil
+}
+
+// Ask shows notice as a question, with notice.Button as the answer yes, and
+// waits for one: true when the button is clicked; false when the notice is
+// dismissed, or ctx ends first (the notice is then taken down).
+func (n *Notifier) Ask(ctx context.Context, notice Notice) (bool, error) {
+	ch := make(chan bool, 1)
+	obj := n.conn.Object(notifications, notificationsPath)
+	// Held until the answer has somewhere to go.
+	n.mu.Lock()
+	call := obj.Call(notifications+".Notify", 0,
+		"tether", n.ids[notice.Key], "network-server", notice.Summary, notice.Body,
+		[]string{notificationAction, notice.Button},
+		map[string]dbus.Variant{"urgency": dbus.MakeVariant(byte(2))}, int32(0))
+	var id uint32
+	err := call.Err
+	if err == nil {
+		err = call.Store(&id)
+	}
+	if err == nil {
+		n.ids[notice.Key] = id
+		n.answers[id] = ch
+	}
+	n.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	select {
+	case yes := <-ch:
+		return yes, nil
+	case <-ctx.Done():
+		n.mu.Lock()
+		delete(n.answers, id)
+		n.mu.Unlock()
+		obj.Call(notifications+".CloseNotification", 0, id)
+		return false, ctx.Err()
+	}
 }
 
 func (n *Notifier) Close() error { return n.conn.Close() }

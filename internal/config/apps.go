@@ -24,7 +24,7 @@ type App struct {
 	AppID string `toml:"app_id"` // the window's Wayland app_id, normally detected
 
 	Autostart bool  `toml:"autostart"` // launch when the profile comes up
-	Desktop   *bool `toml:"desktop"`   // write a launcher entry; default true
+	Desktop   *bool `toml:"desktop"`   // show it in launchers; default true (a remote app keeps a hidden entry for its taskbar icon)
 
 	DBus        DBusMode          `toml:"dbus"`   // default DBusIsolated
 	Portal      PortalMode        `toml:"portal"` // default PortalAuto

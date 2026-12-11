@@ -44,7 +44,10 @@ type want struct {
 	usb      map[string]wantUSB
 	authKeys map[string]wantAuthKey
 	apps     map[string]wantApp
-	backoff  config.Backoff
+	// entries are all the apps in the config on this host, active or not:
+	// they get .desktop entries either way.
+	entries map[string]wantApp
+	backoff config.Backoff
 	// For apps: the local waypipe binary, the options every app gets, and
 	// the host's name for window titles.
 	waypipe     string
@@ -412,6 +415,7 @@ func (s *session) run(ctx context.Context) {
 			usbFailed := s.syncUSB(ctx, m, w, usbRT)
 			keyFailed := s.syncAuthKeys(ctx, m, w, &keyRT)
 			appFailed := s.syncApps(ctx, m, w, appRT)
+			s.refreshEntries(ctx, m, w, appRT)
 			if (fwdFailed || mountFailed || usbFailed || keyFailed || appFailed) && fwdRetry == nil {
 				fwdRetry = time.NewTimer(forwardRetryInterval)
 			}

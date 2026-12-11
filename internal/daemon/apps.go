@@ -83,6 +83,9 @@ type appRuntime struct {
 	procs      map[string]*appProc
 	autostarts map[string]bool // autostarted on this connection while wanted
 	pending    []appRequest    // waiting for the connection
+	// The connection whose app entries are refreshed, and which ones were.
+	entriesFor  *openssh.Master
+	entriesDone map[string]bool
 }
 
 func newAppRuntime() *appRuntime {
@@ -325,7 +328,7 @@ func (s *session) startApp(ctx context.Context, m *openssh.Master, w want, rt *a
 	wa.Move, wa.Confirmed, wa.Force = string(cmp.Or(l.move, config.MoveNever)), l.confirm, l.force
 	if !native && w.desktopEntries {
 		// Before the app starts, so its window finds its taskbar icon.
-		if key := s.prepareEntry(ctx, m, w, l, wa); key != "" && wa.Key == "" {
+		if key := s.resolveEntry(ctx, m, w, l.id, l.app, wa); key != "" && wa.Key == "" {
 			wa.Key = key
 		}
 	}

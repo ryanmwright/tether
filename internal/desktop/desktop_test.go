@@ -168,3 +168,21 @@ func TestAliases(t *testing.T) {
 		t.Errorf("left after Remove: %q", m)
 	}
 }
+
+// TestRead: what Write wrote reads back, aliases included.
+func TestRead(t *testing.T) {
+	d := DirsIn(t.TempDir())
+	if _, ok := d.Read("tether-work-kate"); ok {
+		t.Error("read an entry that isn't there")
+	}
+	e := Entry{ID: AppEntryID("work", "gedit"), Name: "Text Editor (Office)", Exec: []string{"tether"},
+		Icon: "/icons/gedit.svg", StartupWMClass: "org.gnome.gedit", Aliases: []string{"gedit", "gedit-x"}, NoDisplay: true}
+	if _, err := d.Write(e); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := d.Read(e.ID)
+	if !ok || got.Name != e.Name || got.Icon != e.Icon || got.StartupWMClass != e.StartupWMClass ||
+		!got.NoDisplay || !slices.Equal(slices.Sorted(slices.Values(got.Aliases)), e.Aliases) {
+		t.Errorf("read back %+v", got)
+	}
+}

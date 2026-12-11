@@ -60,8 +60,8 @@ func TestAppDesktopEntry(t *testing.T) {
 	}
 	content, fi := h.entry("tether-work-fake")
 	cached := filepath.Join(h.data, "tether", "icons", "dev", "work_fake.svg")
-	for _, want := range []string{"Name=Fake (Dev Box)\n", "Exec=", " app run work/fake\n", "StartupWMClass=org.example.Fake\n",
-		"Icon=" + cached + "\n", "NoDisplay=true\n"} {
+	for _, want := range []string{"Name=Fake (Dev Box)\n", "Exec=", " app run --notify work/fake\n", "StartupWMClass=org.example.Fake\n",
+		"Icon=" + cached + "\n"} {
 		if !strings.Contains(content, want) {
 			t.Errorf("entry lacks %q:\n%s", want, content)
 		}
@@ -103,7 +103,7 @@ func TestAppDesktopEntryAdhoc(t *testing.T) {
 		t.Fatal(err)
 	}
 	content, _ := h.entry("tether-adhoc-dev-" + waypipetest.AppName)
-	if !strings.Contains(content, "StartupWMClass="+waypipetest.AppName+"\n") || !strings.Contains(content, " app run dev -- "+waypipetest.AppName+" x\n") {
+	if !strings.Contains(content, "StartupWMClass="+waypipetest.AppName+"\n") || !strings.Contains(content, " app run --notify dev -- "+waypipetest.AppName+" x\n") {
 		t.Errorf("entry:\n%s", content)
 	}
 	h.stop(t, id)
@@ -261,5 +261,106 @@ func TestAppImport(t *testing.T) {
 	err := h.c.Call(context.Background(), api.MethodAppImport, api.AppImportParams{Host: "dev", ID: "nope"}, &res)
 	if err == nil || !strings.Contains(err.Error(), "no app nope.desktop") {
 		t.Errorf("missing entry: %v", err)
+	}
+}
+
+// TestAppLauncherEntries: every app in the config has its entry, shown in
+// launchers unless desktop = false, whether its profile is up or not. The
+// host's first connection fills in the app_id and icon, and they stay
+// through a profile going down and a reload.
+func TestAppLauncherEntries(t *testing.T) {
+	h := startWithApps(t, fakeAppNoIDTOML+`
+[[profiles.work.apps]]
+name = "quiet"
+command = ["`+waypipetest.AppName+`"]
+desktop = false
+`)
+	content := h.waitEntry(t, "tether-work-fake", "Name=")
+	for _, want := range []string{"Name=Fake (Dev Box)\n", " app run --notify work/fake\n"} {
+		if !strings.Contains(content, want) {
+			t.Errorf("entry before any connection lacks %q:\n%s", want, content)
+		}
+	}
+	if strings.Contains(content, "NoDisplay") || strings.Contains(content, "StartupWMClass") {
+		t.Errorf("entry before any connection:\n%s", content)
+	}
+	if quiet := h.waitEntry(t, "tether-work-quiet", "NoDisplay"); !strings.Contains(quiet, "NoDisplay=true\n") {
+		t.Errorf("a desktop = false app's entry should be hidden (it's still its taskbar icon):\n%s", quiet)
+	}
+
+	h.remoteFile(t, "sys/applications/org.example.Fake.desktop",
+		"[Desktop Entry]\nName=Fake\nExec="+waypipetest.AppName+" %U\nIcon=org.example.Fake\n")
+	h.remoteFile(t, "sys/icons/hicolor/scalable/apps/org.example.Fake.svg", "<svg>one</svg>")
+	h.call(t, api.MethodUp, api.TargetParams{Name: "work"}, nil)
+	cached := filepath.Join(h.data, "tether", "icons", "dev", "work_fake.svg")
+	resolved := func() bool {
+		c, _ := h.entry("tether-work-fake")
+		return strings.Contains(c, "StartupWMClass=org.example.Fake\n") && strings.Contains(c, "Icon="+cached+"\n")
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for !resolved() && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !resolved() {
+		c, _ := h.entry("tether-work-fake")
+		t.Fatalf("the connection didn't fill in the entry:\n%s", c)
+	}
+	if len(h.fake.Of(waypipetest.KindApp)) != 0 {
+		t.Error("filling in entries launched an app")
+	}
+
+	h.call(t, api.MethodDown, api.TargetParams{Name: "work"}, nil)
+	h.call(t, api.MethodReload, nil, nil)
+	if !resolved() {
+		c, _ := h.entry("tether-work-fake")
+		t.Errorf("after the profile went down and a reload:\n%s", c)
+	}
+	if alias, _ := h.entry("tether-work-fake--" + waypipetest.AppName); alias == "" {
+		t.Error("the alias entry went with the reload")
+	}
+}
+
+// TestAppLauncherEntriesLocal: a local app's entry is named for this
+// machine, and leaves the window's app_id to the app's own entry; with
+// desktop = false it has none.
+func TestAppLauncherEntriesLocal(t *testing.T) {
+	data := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", data)
+	t.Setenv("TETHER_TEST_LOCAL_HOST", "1")
+	startWith(t, `
+[profiles.here]
+host = "local"
+[[profiles.here.apps]]
+name = "fake"
+label = "Fake"
+command = ["`+waypipetest.AppName+`"]
+app_id = "org.example.Fake"
+[[profiles.here.apps]]
+name = "quiet"
+command = ["`+waypipetest.AppName+`"]
+desktop = false
+`, func(*Options) {})
+	h := &appHarness{data: data}
+	content := h.waitEntry(t, "tether-here-fake", "Name=")
+	if !strings.Contains(content, "Name=Fake (here)\n") || !strings.Contains(content, " app run --notify here/fake\n") ||
+		strings.Contains(content, "StartupWMClass") || strings.Contains(content, "NoDisplay") {
+		t.Errorf("entry:\n%s", content)
+	}
+	if quiet, _ := h.entry("tether-here-quiet"); quiet != "" {
+		t.Errorf("a local desktop = false app has an entry:\n%s", quiet)
+	}
+}
+
+// waitEntry waits for entry id to say want, as the config's first load
+// may still be writing entries when the daemon answers.
+func (h *appHarness) waitEntry(t *testing.T, id, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		c, _ := h.entry(id)
+		if strings.Contains(c, want) || time.Now().After(deadline) {
+			return c
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

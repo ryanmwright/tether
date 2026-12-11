@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/ryanmwright/tether/internal/api"
+	"github.com/ryanmwright/tether/internal/tray"
 )
 
 func newAppCmd(g *globalFlags) *cobra.Command {
@@ -76,7 +78,7 @@ func appRunParams(args []string, dbus string, env, waypipeArgs []string) (api.Ap
 func newAppRunCmd(g *globalFlags) *cobra.Command {
 	var dbus string
 	var env, waypipeArgs []string
-	var yes, force bool
+	var yes, force, notify bool
 	cmd := &cobra.Command{
 		Use:   "run (PROFILE/APP | HOST [--] COMMAND [ARG...])",
 		Short: "Run an app from a profile, or a command on a host, with its windows here",
@@ -88,7 +90,20 @@ func newAppRunCmd(g *globalFlags) *cobra.Command {
 			"(its move setting: \"ask\", \"auto\" or \"never\"). It's asked to quit, and is\n" +
 			"left alone if it doesn't within its quit_timeout, unless --force.",
 		Args: cobra.MinimumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
+			var n *tray.Notifier
+			if notify {
+				if n, err = tray.NewNotifier(nil); err != nil {
+					n = nil // no notification service: say it on stderr only
+				} else {
+					defer n.Close()
+					defer func() {
+						if err != nil && !errors.Is(err, errDeclined) {
+							n.Show(tray.Notice{Key: "app-run", Summary: "Couldn't run " + appRunName(args), Body: err.Error(), Urgent: true})
+						}
+					}()
+				}
+			}
 			params, err := appRunParams(args, dbus, env, waypipeArgs)
 			if err != nil {
 				return err
@@ -105,11 +120,22 @@ func newAppRunCmd(g *globalFlags) *cobra.Command {
 				return err
 			}
 			if q := res.Confirm; q != nil {
-				if !isTerminal(cmd.InOrStdin()) {
+				if n != nil {
+					actx, cancel := context.WithTimeout(ctx, askTimeout)
+					// The first sentence says where it is; the rest is the question.
+					summary, body, _ := strings.Cut(q.Message, ". ")
+					ok, err := n.Ask(actx, tray.Notice{Key: "app-run", Summary: strings.TrimSuffix(summary, "."), Body: body, Button: "Move it here"})
+					cancel()
+					if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+						return err
+					}
+					if !ok {
+						return fmt.Errorf("%s: left where it is: %w", res.ID, errDeclined)
+					}
+				} else if !isTerminal(cmd.InOrStdin()) {
 					fmt.Fprintln(cmd.ErrOrStderr(), q.Message)
 					return fmt.Errorf("%s: not moved; run with --yes to move it here", res.ID)
-				}
-				if !confirm(cmd, q.Message) {
+				} else if !confirm(cmd, q.Message) {
 					return fmt.Errorf("%s: left where it is", res.ID)
 				}
 				params.Confirm = true
@@ -131,7 +157,28 @@ func newAppRunCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringArrayVar(&waypipeArgs, "waypipe-arg", nil, "extra argument for the remote waypipe server, e.g. --waypipe-arg=--video=hw (repeatable)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "if it's open elsewhere, close it there and open it here without asking")
 	cmd.Flags().BoolVar(&force, "force", false, "kill it where it's open if it doesn't quit in time")
+	cmd.Flags().BoolVar(&notify, "notify", false, "ask and report through desktop notifications, not the terminal (for launchers; tether's .desktop entries use it)")
 	return cmd
+}
+
+// askTimeout is how long app run --notify waits for an answer.
+const askTimeout = 2 * time.Minute
+
+// errDeclined: the user said no; nothing to report.
+var errDeclined = errors.New("declined")
+
+// appRunName is what app run's args name, for messages: the profile's app,
+// or the command.
+func appRunName(args []string) string {
+	for i, a := range args {
+		if a == "--" && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	if len(args) > 1 {
+		return args[1]
+	}
+	return args[0]
 }
 
 // isTerminal says whether r is an interactive terminal.
