@@ -2012,9 +2012,11 @@ account), the lid switch (needs hardware), `dbus = "filtered"`, and wprs.
   reconnect idea in T0 for Qt apps.
 - **Version skew** between home and laptop waypipe (answered in T7): doctor
   warns when major.minor differs; `app.run` doesn't refuse.
-- **Default `dbus` mode**: choose between `isolated`, `filtered` and
-  `session` after the T0 tests. With the move check in place, `isolated` is
-  no longer needed to avoid hand-offs, and it costs stored credentials.
+- **Default `dbus` mode** (answered in T0): `isolated`, because under
+  `session` a hand-off to a copy already on the laptop can be silent. Still
+  to check on real machines: whether apps on a private bus lose stored
+  credentials (keyring logins for Teams/Slack); `dbus = "session"` on that
+  app is the fallback.
 - **xpra (T17)**: check these before starting T17:
   - Whether `xpra start --bind=<path>` plus `xpra attach socket://` works
     through a forwarded Unix socket with the xpra versions in nixpkgs.
