@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"github.com/ryanmwright/tether/internal/config"
 	"github.com/ryanmwright/tether/internal/forward"
 	"github.com/ryanmwright/tether/internal/openssh"
+	"github.com/ryanmwright/tether/internal/rpc"
 	"github.com/ryanmwright/tether/internal/waypipe"
 )
 
@@ -787,13 +789,14 @@ func (e *appStderr) Write(b []byte) (int, error) {
 }
 
 // appRun asks for an app: a profile's (Profile and App), or an ad-hoc
-// command on Host. T6 fills it from the app.run RPC.
+// command on Host, as app.run gives it.
 type appRun struct {
 	Profile, App string
 	Host         string
 	Command      []string
 	Env          map[string]string
 	DBus         config.DBusMode
+	WaypipeArgs  []string
 	// The caller's display, to show the app on; empty to find one.
 	WaylandDisplay, RuntimeDir string
 }
@@ -854,11 +857,11 @@ func (d *Daemon) appLaunch(r appRun) (appLaunch, string, error) {
 	if r.Profile != "" {
 		p, ok := d.cfg.Profiles[r.Profile]
 		if !ok {
-			return l, "", fmt.Errorf("unknown profile %q", r.Profile)
+			return l, "", rpc.Errorf(api.CodeNotFound, "no profile named %q", r.Profile)
 		}
 		i := slices.IndexFunc(p.Apps, func(a config.App) bool { return a.Name == r.App })
 		if i < 0 {
-			return l, "", fmt.Errorf("profile %s has no app %q", r.Profile, r.App)
+			return l, "", rpc.Errorf(api.CodeNotFound, "profile %s has no app %q", r.Profile, r.App)
 		}
 		l.app, l.profile, l.id = p.Apps[i], r.Profile, p.Apps[i].ID(r.Profile)
 		if !d.active[r.Profile] {
@@ -878,13 +881,13 @@ func (d *Daemon) appLaunch(r appRun) (appLaunch, string, error) {
 	}
 	host, ok := d.host(r.Host)
 	if !ok {
-		return l, "", fmt.Errorf("unknown host %q", r.Host)
+		return l, "", rpc.Errorf(api.CodeNotFound, "no host named %q", r.Host)
 	}
 	if host.Local {
 		return l, "", errors.New("apps can't run on the local host")
 	}
 	name := safeName(filepath.Base(r.Command[0]))
-	l.app = config.App{Name: name, Command: r.Command, Env: r.Env, DBus: r.DBus}
+	l.app = config.App{Name: name, Command: r.Command, Env: r.Env, DBus: r.DBus, WaypipeArgs: r.WaypipeArgs}
 	l.id = r.Host + ":" + name
 	if h := d.sessions[r.Host]; h != nil {
 		h.s.mu.Lock()
@@ -901,8 +904,8 @@ func (d *Daemon) appLaunch(r appRun) (appLaunch, string, error) {
 }
 
 // stopApp asks a running app to quit, and returns without waiting: it may
-// ask whether to save first.
-func (d *Daemon) stopApp(ctx context.Context, id string) error {
+// ask whether to save first. It returns the app's host.
+func (d *Daemon) stopApp(ctx context.Context, id string) (string, error) {
 	d.mu.Lock()
 	host := ""
 	if h, _, ok := strings.Cut(id, ":"); ok {
@@ -913,8 +916,48 @@ func (d *Daemon) stopApp(ctx context.Context, id string) error {
 	h := d.sessions[host]
 	d.mu.Unlock()
 	if h == nil {
-		return fmt.Errorf("no app %q", id)
+		return "", rpc.Errorf(api.CodeNotFound, "no app %q", id)
 	}
 	_, err := h.s.requestApp(ctx, appRequest{stop: id})
-	return err
+	return host, err
+}
+
+func (d *Daemon) handleAppRun(ctx context.Context, params json.RawMessage) (any, error) {
+	p, err := decode[api.AppRunParams](params)
+	if err != nil {
+		return nil, err
+	}
+	if (p.Profile == "") == (p.Host == "") {
+		return nil, rpc.Errorf(rpc.CodeInvalidParams, "give a profile and app, or a host and command")
+	}
+	if p.Profile != "" && (p.App == "" || len(p.Command) > 0) {
+		return nil, rpc.Errorf(rpc.CodeInvalidParams, "a profile's app takes its name, and no command")
+	}
+	id, err := d.runApp(ctx, appRun{
+		Profile: p.Profile, App: p.App,
+		Host: p.Host, Command: p.Command, Env: p.Env, DBus: config.DBusMode(p.DBus), WaypipeArgs: p.WaypipeArgs,
+		WaylandDisplay: p.WaylandDisplay, RuntimeDir: p.RuntimeDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+	host := p.Host
+	if host == "" {
+		d.mu.Lock()
+		host = d.cfg.Profiles[p.Profile].Host
+		d.mu.Unlock()
+	}
+	return api.AppResult{ID: id, Host: host, Generation: d.gen.Load()}, nil
+}
+
+func (d *Daemon) handleAppStop(ctx context.Context, params json.RawMessage) (any, error) {
+	p, err := decode[api.AppStopParams](params)
+	if err != nil {
+		return nil, err
+	}
+	host, err := d.stopApp(ctx, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	return api.AppResult{ID: p.ID, Host: host, Generation: d.gen.Load()}, nil
 }

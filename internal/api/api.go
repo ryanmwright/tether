@@ -30,6 +30,8 @@ const (
 	MethodKubeGC        = "kube.gc"
 	MethodKubeTargets   = "kube.targets"
 	MethodFSList        = "fs.list"
+	MethodAppRun        = "app.run"
+	MethodAppStop       = "app.stop"
 
 	// MethodSubscribe makes the daemon push EventStatus notifications, each
 	// carrying a full Status, now and whenever anything changes; and, if
@@ -43,7 +45,7 @@ const (
 // method or field that clients rely on is added or changed, so a client can
 // tell it's talking to an older daemon left running across an upgrade.
 // Daemons from before it existed report 0.
-const ProtocolVersion = 8
+const ProtocolVersion = 9
 
 // Application error codes (outside the range reserved by JSON-RPC).
 const (
@@ -176,6 +178,37 @@ func (a AppStatus) Detail() string {
 		return "since " + a.Started.Local().Format(time.TimeOnly)
 	}
 	return ""
+}
+
+// AppRunParams asks for an app: a profile's (Profile and App), or an ad-hoc
+// Command on Host. Its profile, or its host, is brought up if it's down.
+type AppRunParams struct {
+	Profile string `json:"profile,omitempty"`
+	App     string `json:"app,omitempty"`
+
+	Host        string            `json:"host,omitempty"`
+	Command     []string          `json:"command,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	DBus        string            `json:"dbus,omitempty"` // "isolated" (default) or "session"
+	WaypipeArgs []string          `json:"waypipe_args,omitempty"`
+
+	// The caller's Wayland display and runtime directory, to show the app
+	// on. Empty: the daemon's own, or else the first display it finds.
+	WaylandDisplay string `json:"wayland_display,omitempty"`
+	RuntimeDir     string `json:"runtime_dir,omitempty"`
+}
+
+// AppResult is returned by app.run, once the app runs on the remote, and
+// by app.stop, once the app has been asked to quit.
+type AppResult struct {
+	ID         string `json:"id"`
+	Host       string `json:"host"`
+	Generation uint64 `json:"generation"`
+}
+
+// AppStopParams names an app to ask to quit: its AppStatus.ID.
+type AppStopParams struct {
+	ID string `json:"id"`
 }
 
 // Title names the host for people: its display name, or else its name.

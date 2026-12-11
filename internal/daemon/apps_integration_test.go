@@ -2,10 +2,12 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/ryanmwright/tether/internal/api"
 	"github.com/ryanmwright/tether/internal/openssh"
+	"github.com/ryanmwright/tether/internal/rpc"
 	"github.com/ryanmwright/tether/internal/sshtest"
 	"github.com/ryanmwright/tether/internal/waypipe"
 	"github.com/ryanmwright/tether/internal/waypipetest"
@@ -23,7 +26,6 @@ import (
 // fake waypipe, and a fake Wayland display here.
 type appHarness struct {
 	*sshHarness
-	d       *Daemon
 	fake    *waypipetest.Fake
 	remote  string // the remote's XDG_RUNTIME_DIR
 	display string // WAYLAND_DISPLAY here
@@ -60,32 +62,30 @@ func startWithApps(t *testing.T, extraTOML string) *appHarness {
 
 	cfg := fmt.Sprintf("[defaults]\nreconnect_backoff = \"100ms..500ms\"\n\n[hosts.dev]\nssh = %q\ndisplay_name = \"Dev Box\"\n%s",
 		sshtest.HostAlias, extraTOML)
-	dc := make(chan *Daemon, 1)
 	h := startWith(t, cfg, func(o *Options) {
 		o.SSH = openssh.Options{ConfigFile: srv.ConfigFile}
-		o.started = func(d *Daemon) { dc <- d }
 	})
 	return &appHarness{
 		sshHarness: &sshHarness{harness: h, srv: srv, c: h.client(t)},
-		d:          <-dc, fake: fake, remote: remote, display: display,
+		fake:       fake, remote: remote, display: display,
 	}
 }
 
-func (h *appHarness) run(t *testing.T, r appRun) (string, error) {
+func (h *appHarness) run(t *testing.T, r api.AppRunParams) (string, error) {
 	t.Helper()
 	if r.WaylandDisplay == "" {
 		r.WaylandDisplay = h.display
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return h.d.runApp(ctx, r)
+	var res api.AppResult
+	err := h.c.Call(ctx, api.MethodAppRun, r, &res)
+	return res.ID, err
 }
 
 func (h *appHarness) stop(t *testing.T, id string) {
 	t.Helper()
-	if err := h.d.stopApp(context.Background(), id); err != nil {
-		t.Fatalf("stopping %s: %v", id, err)
-	}
+	h.call(t, api.MethodAppStop, api.AppStopParams{ID: id}, nil)
 }
 
 func app(st api.Status, hostName, id string) api.AppStatus {
@@ -143,7 +143,7 @@ func TestAppRunAndStop(t *testing.T) {
 		t.Errorf("app shown before its profile is up: %+v", got)
 	}
 
-	id, err := h.run(t, appRun{Profile: "work", App: "fake"})
+	id, err := h.run(t, api.AppRunParams{Profile: "work", App: "fake"})
 	if err != nil || id != "work/fake" {
 		t.Fatalf("run = %q, %v", id, err)
 	}
@@ -173,7 +173,7 @@ func TestAppRunAndStop(t *testing.T) {
 	}
 
 	// Running it again doesn't start a second copy.
-	if id, err := h.run(t, appRun{Profile: "work", App: "fake"}); err != nil || id != "work/fake" {
+	if id, err := h.run(t, api.AppRunParams{Profile: "work", App: "fake"}); err != nil || id != "work/fake" {
 		t.Errorf("second run = %q, %v", id, err)
 	}
 	if n := len(h.fake.Of(waypipetest.KindApp)); n != 1 {
@@ -199,7 +199,7 @@ func TestAppRunAndStop(t *testing.T) {
 
 func TestAppConnectionLost(t *testing.T) {
 	h := startWithApps(t, fakeAppTOML+`restart = "on-failure"`+"\n")
-	if _, err := h.run(t, appRun{Profile: "work", App: "fake"}); err != nil {
+	if _, err := h.run(t, api.AppRunParams{Profile: "work", App: "fake"}); err != nil {
 		t.Fatal(err)
 	}
 	h.waitApp(t, "work/fake", api.AppRunning)
@@ -219,7 +219,7 @@ func TestAppConnectionLost(t *testing.T) {
 
 func TestAppProfileDown(t *testing.T) {
 	h := startWithApps(t, fakeAppTOML)
-	if _, err := h.run(t, appRun{Profile: "work", App: "fake"}); err != nil {
+	if _, err := h.run(t, api.AppRunParams{Profile: "work", App: "fake"}); err != nil {
 		t.Fatal(err)
 	}
 	h.waitApp(t, "work/fake", api.AppRunning)
@@ -236,7 +236,7 @@ func TestAppProfileDown(t *testing.T) {
 // its host stays up stops it.
 func TestAppStopsWhenNoLongerOffered(t *testing.T) {
 	h := startWithApps(t, fakeAppTOML)
-	if _, err := h.run(t, appRun{Profile: "work", App: "fake"}); err != nil {
+	if _, err := h.run(t, api.AppRunParams{Profile: "work", App: "fake"}); err != nil {
 		t.Fatal(err)
 	}
 	h.waitApp(t, "work/fake", api.AppRunning)
@@ -258,7 +258,7 @@ host = "dev"
 name = "handoff"
 command = ["`+waypipetest.AppName+`", "--no-connect"]
 `)
-	_, err := h.run(t, appRun{Profile: "work", App: "handoff"})
+	_, err := h.run(t, api.AppRunParams{Profile: "work", App: "handoff"})
 	if err == nil || !strings.Contains(err.Error(), "handed off") {
 		t.Errorf("run = %v; want the hand-off message", err)
 	}
@@ -279,7 +279,7 @@ name = "missing"
 command = ["no-such-app"]
 restart = "on-failure"
 `)
-	_, err := h.run(t, appRun{Profile: "work", App: "missing"})
+	_, err := h.run(t, api.AppRunParams{Profile: "work", App: "missing"})
 	if err == nil || !strings.Contains(err.Error(), "no-such-app not found on the remote") {
 		t.Errorf("run = %v", err)
 	}
@@ -325,7 +325,7 @@ func TestAppElsewhere(t *testing.T) {
 	}
 
 	// Asking for it explicitly takes it back.
-	if _, err := h.run(t, appRun{Profile: "work", App: "fake"}); err != nil {
+	if _, err := h.run(t, api.AppRunParams{Profile: "work", App: "fake"}); err != nil {
 		t.Fatal(err)
 	}
 	h.waitApp(t, "work/fake", api.AppRunning)
@@ -333,12 +333,16 @@ func TestAppElsewhere(t *testing.T) {
 
 func TestAppAdHoc(t *testing.T) {
 	h := startWithApps(t, "")
-	id, err := h.run(t, appRun{Host: "dev", Command: []string{waypipetest.AppName, "x"}, DBus: "session",
-		Env: map[string]string{"TETHER_TEST_X": "1"}})
+	id, err := h.run(t, api.AppRunParams{Host: "dev", Command: []string{waypipetest.AppName, "x"}, DBus: "session",
+		WaypipeArgs: []string{"--compress=lz4"},
+		Env:         map[string]string{"TETHER_TEST_X": "1"}})
 	if err != nil || id != "dev:"+waypipetest.AppName {
 		t.Fatalf("run = %q, %v", id, err)
 	}
 	rec := h.fake.WaitFor(t, waypipetest.KindApp, 1, 10*time.Second)[0]
+	if srv := h.fake.Of(waypipetest.KindServer); len(srv) != 1 || !slices.Contains(srv[0].Args, "--compress=lz4") {
+		t.Errorf("servers = %+v; want the waypipe arg", srv)
+	}
 	if rec.Env["TETHER_TEST_X"] != "1" || strings.Join(rec.Args, " ") != "x" {
 		t.Errorf("app = %+v", rec)
 	}
@@ -346,7 +350,7 @@ func TestAppAdHoc(t *testing.T) {
 	if st.Profile != "" || strings.Join(st.Command, " ") != waypipetest.AppName+" x" {
 		t.Errorf("status = %+v", st)
 	}
-	id2, err := h.run(t, appRun{Host: "dev", Command: []string{waypipetest.AppName, "y"}, DBus: "session"})
+	id2, err := h.run(t, api.AppRunParams{Host: "dev", Command: []string{waypipetest.AppName, "y"}, DBus: "session"})
 	if err != nil || id2 != id+"-2" {
 		t.Errorf("second run = %q, %v", id2, err)
 	}
@@ -366,7 +370,7 @@ name = "crash"
 command = ["`+waypipetest.AppName+`", "--exit", "3", "--after", "100ms"]
 restart = "on-failure"
 `)
-	h.run(t, appRun{Profile: "work", App: "crash"})
+	h.run(t, api.AppRunParams{Profile: "work", App: "crash"})
 	h.fake.WaitFor(t, waypipetest.KindApp, restartLimit, 20*time.Second)
 	st := h.waitFor(t, "giving up", func(st api.Status) bool {
 		return strings.Contains(app(st, "dev", "work/crash").Error, "gave up")
@@ -377,5 +381,31 @@ restart = "on-failure"
 	time.Sleep(500 * time.Millisecond)
 	if n := len(h.fake.Of(waypipetest.KindApp)); n != restartLimit {
 		t.Errorf("%d starts; want %d", n, restartLimit)
+	}
+}
+
+// TestAppRunBadRequests: app.run and app.stop say what's wrong with what
+// they're asked for.
+func TestAppRunBadRequests(t *testing.T) {
+	h := start(t, "[hosts.dev]\nssh = \"dev\"\n"+fakeAppTOML)
+	c := h.client(t)
+	for _, tc := range []struct {
+		name   string
+		method string
+		params any
+		code   int
+	}{
+		{"neither", api.MethodAppRun, api.AppRunParams{}, rpc.CodeInvalidParams},
+		{"both", api.MethodAppRun, api.AppRunParams{Profile: "work", App: "fake", Host: "dev", Command: []string{"x"}}, rpc.CodeInvalidParams},
+		{"no app name", api.MethodAppRun, api.AppRunParams{Profile: "work"}, rpc.CodeInvalidParams},
+		{"unknown profile", api.MethodAppRun, api.AppRunParams{Profile: "nope", App: "fake"}, api.CodeNotFound},
+		{"unknown app", api.MethodAppRun, api.AppRunParams{Profile: "work", App: "nope"}, api.CodeNotFound},
+		{"unknown host", api.MethodAppRun, api.AppRunParams{Host: "nope", Command: []string{"x"}}, api.CodeNotFound},
+		{"stop unknown", api.MethodAppStop, api.AppStopParams{ID: "nope/x"}, api.CodeNotFound},
+	} {
+		err := c.Call(context.Background(), tc.method, tc.params, nil)
+		if rpcErr, ok := errors.AsType[*rpc.Error](err); !ok || rpcErr.Code != tc.code {
+			t.Errorf("%s: err = %v; want code %d", tc.name, err, tc.code)
+		}
 	}
 }

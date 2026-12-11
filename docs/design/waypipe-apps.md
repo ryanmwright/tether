@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T5 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T6 are done, and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1371,9 +1371,39 @@ and waypipe 0.11, and with the fakes in tests.
   catalog launch brings its profile up.
 - Logs: `$XDG_RUNTIME_DIR/tether/apps/<host>-<profile>-<name>-<n>.log`
   (ad hoc: `<host>-<name>-<n>.log`), with the last 5 runs kept.
-- `Daemon.runApp`/`stopApp` exist without RPC. Tests reach them through
-  an unexported `Options.started` hook. T6 adds the RPC methods and the
-  protocol bump; `HostStatus.Apps` and `api.AppStatus` are already in.
+- `Daemon.runApp`/`stopApp` were reached without RPC in T5; T6 put
+  them behind `app.run`/`app.stop`, and the tests now go through RPC.
+
+## Findings from implementation (T6, 2026-12-11)
+
+The RPC methods and the CLI. Checked in the Plasma VM: `tether app run
+office/kate` brought the profile up and opened "[Office] Welcome — Kate"
+at home (about 3.5s, most of it the hand-off window). An ad-hoc
+`tether app run laptop -- kate --new` ran next to it, and `tether app stop`
+on both left nothing on the laptop.
+
+- **API**: `AppRunParams` has no `Wait` (`app.run` always waits until the
+  app runs remotely, or for the hand-off window, as `runApp` does). It
+  gains `DBus` and `WaypipeArgs` for ad-hoc launches. One `AppResult{ID,
+  Host, Generation}` answers both `app.run` and `app.stop`. Unknown
+  profiles, apps, hosts and IDs return `CodeNotFound`. A request that
+  names both or neither of a profile app and a host command returns
+  `CodeInvalidParams`. `ProtocolVersion` is 9.
+- **`app.stop` returns once the app has been asked to quit**, not when
+  it's gone: it may wait on a save prompt. The CLI says "asked to quit".
+  `app ls` shows `stopping` until the app is gone.
+- **CLI**: `tether app run PROFILE/APP` or `tether app run HOST [--]
+  COMMAND...`. Flags go before HOST, and everything after HOST is the
+  command (non-interspersed flags), so a command's own flags don't need
+  `--`. `--dbus`, `--env` and `--waypipe-arg` are only for ad-hoc
+  commands. A profile's app takes its settings from the config, so `app run`
+  refuses those flags for it. The CLI sends its `WAYLAND_DISPLAY` and
+  `XDG_RUNTIME_DIR`.
+- `tether app logs ID [-f]` reads the latest run's log file directly
+  (the CLI runs on the daemon's machine), and `-f` follows it. It doesn't
+  move on to a newer run's file.
+- `tether app ls` and the APPS table in `tether status` show ID, host,
+  source (profile or `ad-hoc`), state and `AppStatus.Detail()`.
 
 ## T0 results (partial, 2026-12-11)
 

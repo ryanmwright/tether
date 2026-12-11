@@ -19,7 +19,7 @@ func newStatusCmd(g *globalFlags) *cobra.Command {
 	var asJSON, watch bool
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show hosts, forwards and profiles",
+		Short: "Show hosts, forwards, mounts, apps and profiles",
 		Long: "Show hosts, forwards and profiles. With --watch, redraw on every change;\n" +
 			"with --watch --json, print one JSON object per line on every change.",
 		Args: cobra.NoArgs,
@@ -193,6 +193,10 @@ func printStatus(out io.Writer, st *api.Status) {
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", k.Name(), h.Title(), source(k.Profiles, false), k.State, k.Detail())
 			}
 		}
+	}
+
+	if hasApps(st) {
+		printApps(tw, st, true)
 	}
 
 	if len(st.Profiles) > 0 {

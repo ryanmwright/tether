@@ -53,10 +53,6 @@ type Options struct {
 	// GPGMachine names this machine in remote gpg socket paths (default:
 	// gpg.MachineID).
 	GPGMachine string
-
-	// started, if set, is called with the daemon once it serves: tests use
-	// it to reach what has no RPC yet.
-	started func(*Daemon)
 }
 
 type Daemon struct {
@@ -191,6 +187,8 @@ func Run(ctx context.Context, opts Options) error {
 	srv.Handle(api.MethodKubeGC, d.handleKubeGC)
 	srv.Handle(api.MethodKubeTargets, d.handleKubeTargets)
 	srv.Handle(api.MethodFSList, d.handleFSList)
+	srv.Handle(api.MethodAppRun, d.handleAppRun)
+	srv.Handle(api.MethodAppStop, d.handleAppStop)
 	srv.Handle(api.MethodLogs, func(_ context.Context, params json.RawMessage) (any, error) {
 		p, err := decode[api.LogsParams](orEmpty(params))
 		if err != nil {
@@ -228,9 +226,6 @@ func Run(ctx context.Context, opts Options) error {
 		}()
 	}
 
-	if opts.started != nil {
-		opts.started(d)
-	}
 	d.log.Info("daemon started", "version", opts.Version, "socket", opts.SocketPath, "config", opts.ConfigPath)
 	if err := sdNotify("READY=1"); err != nil {
 		d.log.Warn("sd_notify failed", "err", err)
