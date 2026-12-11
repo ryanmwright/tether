@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: designed, not implemented.** Work through the tasks in "Work breakdown" (T0–T19; T17–T19 are optional) in dependency order. Start with the T0 spike.
+> **Status: designed, not implemented.** Work through the tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. Start with the T0 spike.
 
 ## Context
 
@@ -70,14 +70,28 @@ The script is fed on stdin, like the mount script. It:
    (`. /etc/profile; . ~/.profile` if present), because a non-interactive ssh
    session has a thin PATH. That matters on NixOS.
 3. Runs `waypipe [args] --socket "$R" server -- [dbus-run-session --] app...`
-   in the background and records its PID.
+   in the background and records its PID. It also writes the app's entry in
+   the instance registry (see "Roaming") and removes it on exit. While any app
+   runs, the script holds a sleep and idle inhibitor on the laptop
+   (`systemd-inhibit --what=sleep:idle`), so the laptop doesn't suspend under
+   a remote session.
 4. **Ties the remote process to the ssh channel.** It blocks reading stdin; on
-   EOF (tether stopped the app, or the connection died) it sends SIGTERM to
-   the waypipe process group, waits, then SIGKILL. This is the same idea as
-   the local-to-remote mount script. Without it, remote apps could outlive the
-   connection.
+   EOF (tether stopped the app, or the connection died) it shuts the app down
+   in two stages, so the app can save its state while it still has a display:
+   1. Ask the **app** to quit cleanly, using the per-kind strategy from
+      "Quitting cleanly" (or the app's `quit` override), and wait up to
+      `quit_timeout` (default 10s) for it to exit.
+   2. Then send SIGTERM to the waypipe process group, wait, then SIGKILL.
+
+   Signalling the whole group at once would take the display away while the
+   app is still saving. After a connection drop the app can no longer draw,
+   but it can still write its session files, which is what makes "relaunch
+   after reconnect" restore the previous state. This is the same idea as the
+   local-to-remote mount script. Without the tie, remote apps could outlive
+   the connection.
 5. Exits with waypipe's exit code, so the daemon can tell a normal app exit
-   from a crash.
+   from a crash. Exit code 5 means "quit because another machine moved the
+   app" (see "Roaming"), which the daemon reports as `elsewhere`.
 
 ### D-Bus single-instance problem
 
@@ -87,14 +101,33 @@ laptop's session bus, a new launch hands its arguments to the existing instance
 on the laptop's screen and exits immediately. Firefox and Chromium profiles
 have similar locks.
 
-- Per-app setting `dbus = "isolated" | "session"`. The default is
+- Per-app setting `dbus = "isolated" | "session"`. The provisional default is
   **`"isolated"`**, which wraps the app in `dbus-run-session` so it always
   opens a new window over waypipe.
-- Tradeoff of `"isolated"`: the app can't reach the laptop's KWallet or secret
-  service, and its desktop notifications go nowhere. Users can switch to
-  `"session"` for each app if they need those.
+- Tradeoffs of `"isolated"`:
+  - The app can't reach the laptop's KWallet or secret service, so stored
+    credentials (DataGrip database passwords, git credentials) are missing at
+    home. Its desktop notifications go nowhere.
+  - It lets a second copy start next to one that's already running on the
+    laptop. Two copies share the same session files, recent-file lists and
+    profile locks, which works against "the same app with the same state".
+- Tradeoff of `"session"`: portal dialogs, wallet prompts and notifications
+  are drawn on the laptop's locked screen.
+- **The move check runs before every launch, in every D-Bus mode** (see
+  "Roaming"). With one instance at a time, the hand-off that `isolated` works
+  around mostly can't happen, so `isolated` is no longer needed for that
+  reason. `move = "never"` keeps the old behavior for apps where a second
+  copy is wanted (Konsole, Dolphin).
+- **Candidate third mode, `dbus = "filtered"`** (checked in T0): run the app
+  behind `xdg-dbus-proxy` on the laptop's real session bus. The proxy allows
+  the secret service and KWallet and hides the portals and the app's own
+  unique name. That would give stored credentials without dialogs landing on
+  the laptop's screen. The risk is that some apps refuse to start when they
+  can't register their name. The default (`isolated`, `filtered` or
+  `session`) is decided after T0.
 - Documented gotcha: browsers should use a separate profile (`--profile` or
-  `--user-data-dir`) when the laptop's browser is already running.
+  `--user-data-dir`) when the laptop's browser is already running, unless
+  the browser is moved (see "Roaming").
 
 ### Kinds of apps: plain commands, Flatpaks, JetBrains Toolbox IDEs
 
@@ -404,20 +437,31 @@ inside that session. The `wprsc` client on the home machine shows each
 window as a real local window, and you can disconnect and re-attach later
 with the apps still running.
 
-- **Why it might matter:** it would give xpra's persistence and take-over
-  without xpra's X11 limits (GPU acceleration, HiDPI, Wayland-only apps). It
-  would also make the office case ("open DataGrip at the office through the
-  shared session") nearly as good as opening it natively.
+- **Why it might matter:** it would give xpra's persistence without X11, so
+  Wayland-only apps work and JetBrains IDEs can run in WLToolkit mode.
+- **Limits, from the wprs README (checked 2026-12-11):**
+  - No hardware rendering or dmabuf support. Apps are software-rendered, as
+    with xpra.
+  - Only the core and xdg-shell protocols are implemented. Expect gaps in
+    fractional scaling, server-side decorations and input methods.
+  - The wire protocol is unstable, so `wprsc` and `wprsd` must be the same
+    version on both machines.
+  - `wprsd` pauses frame callbacks while no client is attached.
+  - The README doesn't say whether a second client can take over a session
+    that's already attached.
+
+  So the office case ("open DataGrip at the office through the shared
+  session") is **not** close to opening it natively.
 - **Not designed in detail yet.** It's a candidate, checked in the T0 spike.
   If the spike checks out, T19 adds it behind the same backend boundary, with
   the same shared-session rules as xpra: one session per laptop,
   `attached_by`, `elsewhere`, no reconnect fights, and "already running →
   attach and raise". `backend = "auto"` would then prefer wprs on Wayland
   home machines and xpra on X11 ones.
-- **Unknowns** (from memory, not checked): how mature it is, whether a second
-  client can take over an attached session (or only re-attach after a
-  disconnect), mirroring (probably not), whether it's packaged in nixpkgs,
-  and how it behaves with a JetBrains IDE in WLToolkit mode.
+- **Unknowns** (not checked): whether a second client can take over an
+  attached session (or only re-attach after a disconnect), mirroring
+  (probably not), whether it's packaged in nixpkgs, and how it behaves with a
+  JetBrains IDE in WLToolkit mode.
 
 ### Taking over an app that was opened directly on the laptop
 
@@ -436,52 +480,113 @@ considered and rejected:
 - Most importantly, the laptop is locked when you leave. The lock screen
   takes all input, so remote typing wouldn't reach the app.
 
-tether offers two ways to cover this, and you pick per app:
+tether offers two ways to cover this, and you pick per app. **Graceful move
+is the default path**: the app runs natively on the laptop and through
+waypipe at home, at full quality in both places. Live take-over is opt-in,
+for the few apps whose in-memory state matters.
 
-1. **Live take-over: open the app in the shared session at the office too**
-   (needs T17 xpra or T19 wprs).
-   - On the laptop, tether runs with its built-in `local` host and a profile
-     containing the same apps. The launcher entries it writes there start the
-     app **inside the shared session** and show it on the laptop's screen.
-   - When you get home, `tether app run office/datagrip` (or "Bring apps
-     here") moves the same running DataGrip to your home machine, with
-     unsaved edits, running queries and undo history intact. That's the RDP
-     experience, per app.
-   - The habit change: open those apps from tether's entries (e.g.
-     "DataGrip (shared)"), not the Toolbox or Plasma ones. Toolbox owns
-     `jetbrains-datagrip-<hash>.desktop` in the same directory and rewrites it
-     on updates, so tether can't take over that file. Pin tether's entry
-     instead.
-   - With wprs, the office experience is native Wayland. With xpra, it's
-     X11 without GPU acceleration.
-2. **Graceful move: close it there, reopen it here** (T18; works with every
-   backend, including plain waypipe, and with apps opened natively).
-   - If `tether app run` finds the app already running in the laptop's own
-     session, it **offers** to move it: "DataGrip is open on the laptop. Close
-     it there and reopen here? Unsaved console results and running queries
-     will be lost."
-   - If you confirm, tether asks the app to quit cleanly, waits for it to
-     exit (with a timeout and no force-kill unless you ask), then launches it
-     through the backend. Apps that restore their session come back as they
-     were: JetBrains reopens the project, tabs and consoles; Kate restores
-     its session; Firefox restores its tabs.
-   - **Finding the app:** the remote script matches running processes against
-     the app's resolved command (the `Exec` target, Flatpak instance or
-     JetBrains launcher). For JetBrains this matches the IDE's Java process,
-     whose command line contains the IDE's home directory.
-   - **Quitting cleanly**, per app kind:
-     - KDE apps: `qdbus <name> /MainApplication quit` on the session bus.
-     - Flatpaks: `flatpak kill` is a hard kill, so use SIGTERM to the
-       instance's PID instead.
-     - JetBrains: SIGTERM, which runs the IDE's shutdown hook (saves
-       documents and settings). T0 confirms this.
-     - Everything else: SIGTERM.
-     - `quit = ["cmd", ...]` in config overrides this per app.
-   - **What's lost:** in-memory state (query results, running queries and
-     transactions, undo history). That's why it asks first, unless the app
-     sets `move = "auto"`.
-   - This also replaces the "quick hand-off" error for these apps. Instead of
-     "it's open on the laptop, close it there", you get the offer to move it.
+#### Roaming: one instance, moved between machines (graceful move, T18)
+
+The rule is that an app has **one running instance**, and launching it
+anywhere moves it there: close it where it is, reopen it here. Apps that
+restore their session come back as they were: JetBrains reopens the project,
+tabs and consoles; Kate restores its session; Firefox restores its tabs. This
+works with every backend, including plain waypipe, and with apps opened
+natively. It works in both directions: laptop → home, home → laptop, and
+between two home machines.
+
+- **Instance registry.** Every instance tether launches is recorded on the
+  laptop in `$XDG_RUNTIME_DIR/tether-apps/<key>`:
+  - `<key>` is the app's resolved `app_id` (see "Taskbar icons"), not
+    `<profile>/<name>`, because two machines can name the same app
+    differently in their configs.
+  - The entry holds the app PID, the launch script's PID, the owner (the
+    connecting machine's hostname and local ID), the backend and the start
+    time.
+  - The launch script writes the entry and removes it on exit. An entry whose
+    PID is dead is ignored and removed.
+- **Move check.** Before every launch, in every D-Bus mode, the remote script
+  looks for the app in three places:
+  1. *In the registry, owned by this machine*: it's already running here.
+     tether reports that and starts nothing.
+  2. *In the registry, owned by another machine*: it's displayed somewhere
+     else through tether.
+  3. *Not in the registry, but a matching process exists*: it was opened
+     natively on the laptop.
+- **Finding a native instance:** the remote script matches running processes
+  against the app's resolved command (the `Exec` target, Flatpak instance or
+  JetBrains launcher). For JetBrains this matches the IDE's Java process,
+  whose command line contains the IDE's home directory.
+- **Offering the move.** In cases 2 and 3, `tether app run` **offers** to
+  move the app: "DataGrip is open on the laptop. Close it there and reopen
+  here? Unsaved console results and running queries will be lost." With
+  `move = "auto"` it doesn't ask. With `move = "never"` it skips the check
+  and launches a second copy.
+- **Carrying out the move.** If you confirm, tether asks the app to quit
+  cleanly, waits for it to exit (with a timeout and no force-kill unless you
+  ask), then launches it here.
+  - Case 3 (native): the quit strategy below is applied to the process.
+  - Case 2 (another machine): the script sends SIGUSR1 to the owner's launch
+    script. That script quits its app cleanly, as it does on EOF, and exits
+    with code 5.
+- **Quitting cleanly**, per app kind. The launch script uses the same
+  strategy on EOF (see "Remote launch script"):
+  - KDE apps: `qdbus <name> /MainApplication quit` on the bus the app is on.
+  - Flatpaks: `flatpak kill` is a hard kill, so use SIGTERM to the
+    instance's PID instead.
+  - JetBrains: SIGTERM, which runs the IDE's shutdown hook (saves documents
+    and settings). T0 confirms this.
+  - Everything else: SIGTERM.
+  - `quit = ["cmd", ...]` in config overrides this per app.
+- **The machine that lost the app** sees exit code 5 and marks the app
+  **`elsewhere`** ("moved to <hostname>"), not `failed`, and sends a desktop
+  notification. `restart = "on-failure"` and `autostart` **don't** relaunch
+  an app in the `elsewhere` state. Without that rule, two machines would
+  take the app from each other in a loop. The state clears the next time you
+  launch the app on that machine.
+- **Back at the laptop.** tether runs on the laptop too, with a profile on
+  its built-in `local` host that lists the same apps.
+  - Apps on the `local` host launch **natively**: no waypipe, no D-Bus
+    wrapper, detached from tether so they outlive the daemon. They aren't
+    written to the registry, so from then on they count as native instances.
+  - They go through the same move check. Opening "DataGrip" from tether's
+    launcher entry on the laptop closes the copy displayed at home and opens
+    it on the laptop's screen.
+  - The habit change: on the laptop, open roaming apps from tether's entries,
+    not the Toolbox or Plasma ones. Toolbox owns
+    `jetbrains-datagrip-<hash>.desktop` in the same directory and rewrites it
+    on updates, so tether can't take over that file. Pin tether's entry
+    instead. If you forget, the native launch hands off to the copy at home;
+    running tether's entry afterwards fixes it.
+  - **Prompt on unlock** (optional, T20): when the laptop's session unlocks,
+    the laptop's tether checks the registry. If apps are displayed on another
+    machine, it shows a notification with a "Bring back" action.
+    `move = "auto"` apps come back without asking.
+- **What's lost:** in-memory state (query results, running queries and
+  transactions, undo history). That's why it asks first, unless the app sets
+  `move = "auto"`.
+- This also replaces the "quick hand-off" error for these apps. Instead of
+  "it's open on the laptop, close it there", you get the offer to move it.
+  Hand-off detection stays as a safety net for `move = "never"` apps.
+
+#### Live take-over: open the app in the shared session at the office too
+
+Opt-in per app (`backend = "xpra"` or `"wprs"`; needs T17 or T19).
+
+- On the laptop, the app's `local` entry starts it **inside the shared
+  session** and shows it on the laptop's screen through a local attach.
+- When you get home, `tether app run office/datagrip` (or "Bring apps here")
+  moves the same running DataGrip to your home machine, with unsaved edits,
+  running queries and undo history intact. That's the RDP experience, per
+  app.
+- **The cost is paid every day at the office**, on the machine you use most:
+  the app is software-rendered there too, through X11 with weaker HiDPI
+  (xpra) or through a compositor with only the core protocols (wprs). Use
+  this for apps where losing in-memory state is worse than that, such as
+  DataGrip with long-running queries. Leave everything else on graceful
+  move.
+- The same habit change applies: open the app from tether's entry (e.g.
+  "DataGrip (shared)").
 
 If neither fits (an app you only ever open natively and that doesn't restore
 its state), the fallback is a full remote desktop session; see Follow-ups.
@@ -513,13 +618,14 @@ icon = "org.kde.kate"             # optional; overrides the icon fetched from th
 app_id = "org.kde.kate"           # optional; Wayland app_id for taskbar icon matching (normally detected)
 autostart = false                 # launch when the profile comes up
 desktop = true                    # generate a local launcher entry
-dbus = "isolated"                 # or "session"
+dbus = "isolated"                 # or "session" ("filtered" if T0 confirms it; default decided after T0)
 env = { KATE_FOO = "1" }
 waypipe_args = ["--video=hw"]
 restart = "never"                 # or "on-failure" (relaunch after a crash/reconnect)
 # backend = "xpra"                # optional per-app override (T17; "wprs" with T19)
-move = "ask"                      # T18: "ask" | "auto" | "never" when it's already open natively on the remote
-# quit = ["qdbus", "org.kde.kate", "/MainApplication", "quit"]   # T18: optional clean-quit override
+move = "ask"                      # T18: "ask" | "auto" | "never" when it's already open natively or on another machine
+# quit = ["qdbus", "org.kde.kate", "/MainApplication", "quit"]   # optional clean-quit override (used on stop and on move)
+quit_timeout = "10s"              # how long a clean quit may take before waypipe is stopped
 ```
 
 - New `App` type with `ID()` (`<profile>/<name>`) and `validate()`, called from
@@ -553,19 +659,26 @@ So:
   - Starts `autostart` apps that aren't running yet.
   - Relaunches `restart="on-failure"` apps that died abnormally. It backs off
     and gives up after 3 failures in 1 minute.
+  - Never starts or relaunches an app in the `elsewhere` state (exit code 5,
+    moved to another machine). Only an explicit `app.run` clears it.
   - Any failure arms `fwdRetry`, as the other sync functions do.
 - New channel `s.appDied`, handled by `reapApps`, records the exit status and
-  marks the app `exited` (status 0) or `failed`. The local client dying also
+  marks the app `exited` (status 0), `elsewhere` (status 5) or `failed`. The local client dying also
   goes through this path and marks every running app `failed`.
 - Teardown must be added to all **three** existing paths:
   - `disconnect()`: close stdin on each app so the remote script kills the app,
     then cancel the forward and stop the client.
   - Deferred daemon shutdown: the same steps.
   - `<-doneC(m)` (connection lost): local cleanup only. Mark apps `lost`, stop
-    the client and clear `appRT`. The remote script cleans up on EOF by itself.
+    the client and clear `appRT`. The remote script cleans up on EOF by itself
+    (clean quit first, so the app saves its session).
     After reconnect, `syncApps` relaunches `on-failure` and `autostart` apps.
 - Logs: app stderr goes to `$XDG_RUNTIME_DIR/tether/apps/<host>-<name>-<n>.log`.
   Keep the last N files per app.
+
+**Apps on the `local` host** (T18) don't use a backend. The session launches
+them natively and detached, after the move check, and doesn't track them in
+`appRT`. Their status comes from the process match the move check uses.
 
 **Launching on demand** happens through the session, not a temporary master,
 because apps live as long as the session does. The RPC handler finds the
@@ -580,7 +693,7 @@ session loop.
   - Either `Profile/App` (a catalog entry) or `Host` plus `Command` (ad hoc).
   - Returns `AppRunResult{ID string}`.
 - `MethodAppStop = "app.stop"`, taking `{ID}`.
-- Status: `HostStatus.Apps []AppStatus{ID, Name, Profile, Command, State (available|starting|running|exited|failed|lost), Started, ExitCode, Err, LogPath}`, with `Name()` and `Detail()` like `AuthKeyStatus`.
+- Status: `HostStatus.Apps []AppStatus{ID, Name, Profile, Command, State (available|starting|running|exited|failed|lost|elsewhere), Started, ExitCode, Err, LogPath}`, with `Name()` and `Detail()` like `AuthKeyStatus`.
 - Bump `ProtocolVersion` from 8 to 9.
 - Register the handlers in `daemon.Run` (daemon.go:166-190) and decode params
   with `decode[T]`.
@@ -703,7 +816,7 @@ T0 ─┬─ T1 ─┬─ T3 ─ T4 ─ T5 ─┬─ T6 ─┬─ T16 ─┬─ 
     └─ T2 ─┘                ├─ T7  └─────────────── T14 (after all)
                             ├─ T8
                             ├─ T15 (if T0 says JetBrains needs X11)
-                            ├─ T18 (graceful move; after T6)
+                            ├─ T18 (graceful move, both directions; after T6) ─ T20 (optional unlock prompt)
                             └─ T17 (optional xpra backend; after T6, T7, T8)
                                  └─ T19 (wprs backend, if the T0 spike checks out)
 ```
@@ -745,6 +858,24 @@ can reuse it.
     unsaved edit in a console, does SIGTERM save the edit and exit cleanly?
     Does a relaunch through waypipe reopen the same project and tabs? Also
     test the KDE apps' `/MainApplication quit` over D-Bus.
+  - **Clean quit on EOF:** with an unsaved Kate document and a DataGrip
+    console open through waypipe, kill the ssh channel. Does the two-stage
+    shutdown (quit the app, then stop waypipe) let each app save its session
+    even though its display is gone? Does the relaunch restore it?
+  - **Move between machines:** signal a waypipe-launched DataGrip to quit from
+    a second login, then start it natively. Does it reopen the same project
+    and tabs?
+  - **`dbus = "filtered"`:** run Kate, DataGrip and a Flatpak behind
+    `xdg-dbus-proxy` on the real session bus, with only the secret service
+    and KWallet allowed. Do they start? Do stored credentials work? Do file
+    dialogs stay at home?
+  - **Qt reconnect (30 minutes, speculative):** Qt 6.6+ apps can survive
+    losing their compositor when `QT_WAYLAND_RECONNECT=1` is set. Does a Qt
+    app under waypipe survive a waypipe server restart on the same socket? If
+    so, KDE apps could survive a connection drop on plain waypipe.
+  - **Sleep:** does `systemd-inhibit --what=sleep:idle` keep the laptop awake
+    with the lid closed, or does logind's lid switch setting also need
+    changing?
   - **wprs (T19 candidate):** is it in nixpkgs (or easy to build)? Does a
     DataGrip window (WLToolkit) work through `wprsd`/`wprsc`? Does a
     disconnect followed by a re-attach keep the window? Can a second machine
@@ -762,8 +893,8 @@ can reuse it.
 
 **T2. Config: `App` type and defaults**
 - In `internal/config/config.go`: add `Profile.Apps []App`, `App` with
-  `ID()`/`validate()`, and the `Defaults.Waypipe`, `WaypipeArgs` and
-  `DesktopEntries` fields. Call the validation from `Config.Validate()`.
+  `ID()`/`validate()` (including `quit` and `quit_timeout`, which T3 uses),
+  and the `Defaults.Waypipe`, `WaypipeArgs` and `DesktopEntries` fields. Call the validation from `Config.Validate()`.
 - **Deps**: none. **Done**: new cases in `TestParseFull` and
   `TestParseErrors` (empty command, bad enum, duplicate name) pass.
 
@@ -775,8 +906,14 @@ can reuse it.
   on `mount.Running`.
 - `ResolveRemoteSocketScript`: the remote script that picks the socket path.
 - `AppScript(opts)`: builds the remote launch script (profile sourcing, env,
-  dbus wrap, title prefix, stdin-EOF kill, exit code passthrough, exit code 3
-  when waypipe is missing). It also handles:
+  dbus wrap, title prefix, stdin-EOF shutdown, exit code passthrough, exit
+  code 3 when waypipe is missing). It also handles:
+  - The two-stage shutdown on EOF: the per-kind clean quit (or the `quit`
+    override) with `quit_timeout`, then SIGTERM/SIGKILL to waypipe.
+  - The instance registry entry (`$XDG_RUNTIME_DIR/tether-apps/<key>`),
+    written at start and removed on exit, and the SIGUSR1 trap that quits
+    the app cleanly and exits with code 5.
+  - The sleep and idle inhibitor.
   - The three launch kinds: `command`; `flatpak`, with `--socket=wayland` and
     `--env=` for each variable; and `desktop_entry`, which searches the
     `.desktop` dirs, parses `Exec=` and removes `%` field codes.
@@ -787,6 +924,9 @@ can reuse it.
 - `ResolveDisplay(rpcDisplay, runtimeDir)`: the display fallback chain.
 - **Deps**: T1. **Done**: unit tests pass for:
   - the script text (quoting, env, dbus, args order, and each launch kind)
+  - under `sh` with a fake app: EOF quits the app before waypipe gets
+    SIGTERM; SIGUSR1 gives exit code 5; the registry entry is written and
+    removed
   - parsing `Exec` field codes, with fixtures taken from a real Toolbox
     `jetbrains-datagrip-*.desktop` file and a Flatpak `.desktop` export
   - the display resolution order
@@ -818,6 +958,8 @@ can reuse it.
   - profile down → its apps stopped
   - a fake app that exits 0 right away without the server connecting →
     `failed` with the hand-off message
+  - the launch script exits with code 5 → `elsewhere`, and neither
+    `autostart` nor `on-failure` relaunches it
 
 **T6. API, RPC handlers and CLI**
 - `internal/api/api.go`: add `MethodAppRun` and `MethodAppStop`, the param,
@@ -833,6 +975,8 @@ can reuse it.
 - `checkLocalApps` and `checkRemoteApps` (key=value script), wired in through
   a `useApps` flag in `handleDoctor`, with fix hints.
 - **Deps**: T5 (uses the T3 scripts).
+- Also warn when the remote would suspend on lid close despite the inhibitor
+  (logind `HandleLidSwitch`), if T0 shows that matters.
 - **Done**: doctor tests cover waypipe missing on each side, version skew,
   and a missing app command.
 
@@ -975,25 +1119,49 @@ can reuse it.
     windows appear on the laptop screen.
   - In `mirror` mode, both machines show the window at the same time.
 
-**T18. Graceful move of apps opened natively on the remote**
-- A remote "find" script that matches running processes to the app's
-  resolved command (including the JetBrains Java process and Flatpak
-  instances) and reports PIDs.
-- A per-kind clean-quit strategy, plus the `quit` override.
+**T18. Graceful move between machines** (see "Roaming"; part of the minimum slice)
+- A remote move-check script that reports which of the three cases applies:
+  running under this machine (registry), running under another machine
+  (registry, with the owner's hostname), or running natively (a process that
+  matches the app's resolved command, including the JetBrains Java process
+  and Flatpak instances). It reports the PIDs.
+- Carrying out the move: the T3 clean-quit strategy for a native instance,
+  or SIGUSR1 to the owner's launch script for an instance on another machine.
 - In the daemon:
-  - `app.run` checks for a native instance first. With `move = "ask"` it
-    returns a "needs confirmation" result. The CLI prompts, the tray shows a
-    dialog, and the TUI shows a confirm box.
+  - `app.run` runs the move check first, in every D-Bus mode. With
+    `move = "ask"` it returns a "needs confirmation" result. The CLI prompts,
+    the tray shows a dialog, and the TUI shows a confirm box.
   - When confirmed, it quits the app, waits with a timeout (no force-kill
-    unless `--force`), then launches through the backend.
-- Config: `move` and `quit`. API: a `Confirm` flag on `AppRunParams`, and a
-  `NeedsConfirm` result with the PIDs found and the message.
+    unless `--force`), then launches.
+  - Apps on the `local` host launch natively and detached, after the same
+    check. Check how the `local` host runs commands today (it was built for
+    kubectl) and reuse that.
+  - The machine that lost the app shows `elsewhere` with the new owner's
+    hostname, and sends a notification (`notify.go`).
+- Launcher entries for `local` apps use `Name=<label>` with no host suffix.
+- Config: `move`. API: a `Confirm` flag on `AppRunParams`, and a
+  `NeedsConfirm` result with where the app is running, the PIDs found and
+  the message.
 - **Deps**: T6 (T16 for icons, optional).
 - **Done**:
-  - Integration test with a fake app process: ask → confirm → quit →
-    relaunch; and a timeout with no force.
+  - Integration tests with a fake app process:
+    - native instance: ask → confirm → quit → relaunch; and a timeout with no
+      force
+    - two daemons on one sshd: B runs an app that A has; A's app becomes
+      `elsewhere` and isn't relaunched, even with `restart = "on-failure"`
+    - a `local` launch takes the app from a remote daemon and starts it
+      without waypipe
+    - `move = "never"` starts a second copy
   - Manually: DataGrip open on the laptop moves home and reopens the same
-    project and tabs.
+    project and tabs. Opening it from tether's entry on the laptop moves it
+    back.
+
+**T20. Prompt on unlock** (optional)
+- On the laptop, watch the logind session's `Unlock` signal. When it fires
+  and the registry lists apps owned by another machine, show a notification
+  with a "Bring back" action. `move = "auto"` apps move back without asking.
+- **Deps**: T18. **Done**: a unit test with a fake logind signal, and a
+  manual check after unlocking the laptop.
 
 **T19. wprs backend** (only if the T0 spike checks out)
 - `internal/wprs` behind the backend boundary, reusing T17's shared-session
@@ -1014,16 +1182,20 @@ can reuse it.
 
 ### Minimum useful slice
 
-**T0 → T1 → T2 → T3 → T4 → T5 → T6 → T8 → T16 → T13** is enough for the
-daily workflow: `tether app run office/kate` and `office/datagrip`, Flatpaks,
-the right taskbar icons, and local Teams for screen sharing. T13 is included
-so the Toolbox `desktop_entry` IDs are easy to find. Add T15 if T0 shows that
-WLToolkit isn't good enough. The rest of Milestones C and D can wait. T17
-(xpra) is needed for X11 home machines, for apps that survive a disconnect,
-and for moving or mirroring apps between machines. T19 (wprs) adds the same
-features with native Wayland windows. **T18 (graceful move) is the cheapest
-way to "take over" an app you opened directly on the laptop**, and is a good
-next step after the minimum slice.
+**T0 → T1 → T2 → T3 → T4 → T5 → T6 → T8 → T18 → T16 → T13** is enough for
+the daily workflow: `tether app run office/kate` and `office/datagrip`,
+Flatpaks, moving an app between the laptop and home in both directions, the
+right taskbar icons, and local Teams for screen sharing. T18 comes before the
+icon work because roaming is a core goal and icons are cosmetic. T13 is
+included so the Toolbox `desktop_entry` IDs are easy to find. Add T15 if T0
+shows that WLToolkit isn't good enough. The rest of Milestones C and D can
+wait.
+
+T17 (xpra) is needed for X11 home machines and for live take-over, where an
+app keeps its in-memory state across a disconnect or a move. T19 (wprs) adds
+the same with Wayland windows, if the T0 spike shows it's worth it. Both
+make the app software-rendered at the office too, so they're for the few
+apps that need it.
 
 ## Verification
 
@@ -1059,25 +1231,37 @@ next step after the minimum slice.
     sees it.
   - Pulling the network makes the app close cleanly with status `lost`. No
     orphaned waypipe or kate stays on the laptop (`pgrep -a waypipe`).
-  - Launching Kate while Kate is open on the laptop's own session still opens
-    a window at home (isolated D-Bus).
+  - Pulling the network with an unsaved Kate document: after reconnect and
+    relaunch, Kate restores the session.
+  - With `move = "never"`, launching Kate while Kate is open on the laptop's
+    own session still opens a second window at home.
+  - Laptop → home: with DataGrip open natively on the laptop,
+    `tether app run office/datagrip` at home offers the move, and DataGrip
+    reopens at home with the same project and tabs.
+  - Home → laptop: with the home machine still connected, opening DataGrip
+    from tether's entry on the laptop closes it at home cleanly and opens it
+    natively. Home shows `elsewhere` and doesn't relaunch it.
+  - The laptop doesn't suspend while a remote app is running.
   - A Flatpak app opens at home, and its file-open dialog also appears at
     home.
   - DataGrip (Toolbox, `desktop_entry`) opens at home. After a Toolbox update
     of DataGrip, it still launches without any config change.
-  - With DataGrip open on the laptop, launching it from home reports the
-    hand-off message instead of failing silently.
+  - With DataGrip open on the laptop and `move = "never"`, launching it from
+    home reports the hand-off message instead of failing silently.
 
 ## Open questions and risks (check first in Phase 1)
 
-- **Reconnect**: check whether the current waypipe (Rust rewrite, ≥0.10) still
-  supports reconnecting. If it does, using it would let apps survive a
-  connection drop and would replace the `lost` state. If it doesn't, apps close
-  when the connection drops, and `restart="on-failure"` is the fallback.
+- **Reconnect** (answered 2026-12-11): the Rust rewrite of waypipe (≥0.10)
+  dropped reconnect support; only the legacy `waypipe-c` build keeps it. So
+  on waypipe, apps close when the connection drops. The clean quit on EOF
+  plus `restart="on-failure"` brings them back through their own session
+  restore. Keeping in-memory state across a drop needs T17 or T19, or the Qt
+  reconnect idea in T0 for Qt apps.
 - **Version skew** between home and laptop waypipe: decide whether doctor
   should only warn, or whether `app.run` should refuse to launch.
-- **Default `dbus = "isolated"`**: confirm it's the better default after
-  testing Kate, Dolphin and Konsole against a live laptop session.
+- **Default `dbus` mode**: choose between `isolated`, `filtered` and
+  `session` after the T0 tests. With the move check in place, `isolated` is
+  no longer needed to avoid hand-offs, and it costs stored credentials.
 - **xpra (T17)**: check these before starting T17:
   - Whether `xpra start --bind=<path>` plus `xpra attach socket://` works
     through a forwarded Unix socket with the xpra versions in nixpkgs.
@@ -1091,9 +1275,12 @@ next step after the minimum slice.
   - Whether `xpra control` can raise a specific window, for the
     "already running → raise" behavior.
 - **wprs (T19)**: see the spike items. The main questions are whether a second
-  client can take over and how mature it is.
+  client can take over, and whether software rendering and the missing
+  protocols are acceptable for daily use at the office.
 - **Graceful move (T18)**: whether each app kind really saves its state on a
-  clean quit, especially JetBrains on SIGTERM.
+  clean quit, especially JetBrains on SIGTERM, and whether it still does
+  after its display has gone (the connection-drop case).
+- **Laptop sleep**: whether the inhibitor is enough with the lid closed.
 
 ## Follow-ups (not in scope)
 
