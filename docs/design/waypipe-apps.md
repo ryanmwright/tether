@@ -72,9 +72,10 @@ The script is fed on stdin, like the mount script. It:
 3. Runs `waypipe [args] --socket "$R" server -- [dbus-run-session --] app...`
    in the background and records its PID. It also writes the app's entry in
    the instance registry (see "Roaming") and removes it on exit. While any app
-   runs, the script holds a sleep and idle inhibitor on the laptop
+   runs, the script tries to hold a sleep and idle inhibitor on the laptop
    (`systemd-inhibit --what=sleep:idle`), so the laptop doesn't suspend under
-   a remote session.
+   a remote session. This only works from an SSH session if the laptop
+   allows it through polkit, which is opt-in (see "T0 results").
 4. **Ties the remote process to the ssh channel.** It blocks reading stdin; on
    EOF (tether stopped the app, or the connection died) it shuts the app down
    in two stages, so the app can save its state while it still has a display:
@@ -788,6 +789,10 @@ Turn on a `useApps` flag when any profile defines apps.
   also add `pkgs.dbus` for consistency.
 - `nix/nixos-remote.nix`: new option `tether.remote.waypipe.enable`. It
   installs `pkgs.waypipe` and `pkgs.dbus` in `environment.systemPackages`.
+  Optional `tether.remote.waypipe.keepAwake` (default `false`) adds a
+  polkit rule that lets the user hold sleep and idle inhibitors from an SSH
+  session, so the laptop stays awake while remote apps run (see "T0
+  results").
 - `flake.nix` devShell: add `waypipe` for manual testing.
 
 ## Docs
@@ -1368,6 +1373,15 @@ account), the lid switch (needs hardware), `dbus = "filtered"`, and wprs.
   checked by doctor. Whether that also covers the lid switch under
   PowerDevil still needs real hardware.
 
+  **Decision: keeping the laptop awake is opt-in.** With the rule in
+  place, any remote app left open (including one forgotten on a home
+  machine) would keep the laptop from sleeping, which isn't always
+  wanted. So the NixOS option for the polkit rule
+  (`tether.remote.waypipe.keepAwake`) defaults to off. Without the rule,
+  the script's `systemd-inhibit` call fails harmlessly and the laptop
+  sleeps as configured. Doctor reports which applies rather than
+  warning.
+
 ## Open questions and risks (check first in Phase 1)
 
 - **Reconnect** (answered 2026-12-11): the Rust rewrite of waypipe (≥0.10)
@@ -1402,6 +1416,23 @@ account), the lid switch (needs hardware), `dbus = "filtered"`, and wprs.
 - **Laptop sleep**: whether the inhibitor is enough with the lid closed.
 
 ## Follow-ups (not in scope)
+
+- **Keeping unsaved work across a dropped connection** (T0: Qt apps abort
+  as soon as their Wayland connection breaks, and `QT_WAYLAND_RECONNECT`
+  doesn't help on plain waypipe). Options, roughly cheapest first:
+  - Try `waypipe-c`, the legacy C build that still has reconnect
+    support: whether nixpkgs packages it, whether `--reconnect` holds up
+    through a ControlMaster forward, and whether it can coexist with
+    0.11 on the same machines. Untested.
+  - App-level saving: document turning down Kate's swap-file sync
+    interval, and check how JetBrains IDEs fare (they save on losing
+    focus by default, which may already cover them).
+  - Move the apps that matter to a backend that survives a disconnect:
+    xpra (T17) or wprs (T19), at the cost of software rendering.
+  - A relay of tether's own on the remote that holds each app's Wayland
+    connection through an outage and re-links it to a new `waypipe
+    server` connection when home comes back. This is substantial work,
+    roughly what waypipe's removed reconnect feature did.
 
 - Forward desktop notifications from isolated apps
   (`org.freedesktop.Notifications` proxy).
