@@ -26,6 +26,7 @@ func entriesFixture(t *testing.T) (home, sys string) {
 	write(sys, "org.gnome.Meld.desktop", desktopFixtures[1].content)
 	write(sys, "gone.desktop", "[Desktop Entry]\nType=Application\nName=Gone\nExec=gone\n")
 	write(sys, "hidden.desktop", "[Desktop Entry]\nType=Application\nName=Hidden\nExec=hidden\nNoDisplay=true\n")
+	write(sys, "org.kde.kwrite.desktop", "[Desktop Entry]\nType=Application\nName=KWrite\nExec=kwrite %U\n")
 	write(sys, "vim.desktop", "[Desktop Entry]\nType=Application\nName=Vim\nExec=vim %F\nTerminal=true\n")
 	write(sys, "link.desktop", "[Desktop Entry]\nType=Link\nName=A link\nURL=https://example.org\n")
 	write(sys, "nix-app.desktop", "[Desktop Entry]\nType=Application\nName=Nix App\nExec=/nix/store/abc-nix-app-1.0/bin/nix-app --flag %u\n")
@@ -73,7 +74,7 @@ func TestEntries(t *testing.T) {
 			}
 			// kde4/old.desktop is kde4-old by the spec, which the launch
 			// script doesn't look for: not listed.
-			want := []string{"gone", "jetbrains-datagrip-a1b2c3", "org.kde.kate", "hidden", "link", "nix-app", "org.gnome.Meld", "vim"}
+			want := []string{"gone", "jetbrains-datagrip-a1b2c3", "org.kde.kate", "hidden", "link", "nix-app", "org.gnome.Meld", "org.kde.kwrite", "vim"}
 			if !slices.Equal(ids, want) {
 				t.Fatalf("ids = %q, want %q", ids, want)
 			}
@@ -83,7 +84,7 @@ func TestEntries(t *testing.T) {
 					listed = append(listed, e.ID)
 				}
 			}
-			if want := []string{"jetbrains-datagrip-a1b2c3", "org.kde.kate", "nix-app", "org.gnome.Meld"}; !slices.Equal(listed, want) {
+			if want := []string{"jetbrains-datagrip-a1b2c3", "org.kde.kate", "nix-app", "org.gnome.Meld", "org.kde.kwrite"}; !slices.Equal(listed, want) {
 				t.Errorf("listed = %q, want %q", listed, want)
 			}
 			if !byID["hidden"].Launchable() || byID["gone"].Launchable() || byID["link"].Launchable() {
@@ -99,7 +100,8 @@ func TestEntries(t *testing.T) {
 				target string
 				argv   []string
 			}{
-				{"org.kde.kate", KindCommand, "", []string{"kate"}},
+				{"org.kde.kate", KindCommand, "", []string{"kate", "-b"}},
+				{"org.kde.kwrite", KindCommand, "", []string{"kwrite", "-b"}},
 				{"org.gnome.Meld", KindFlatpak, "org.gnome.Meld", nil},
 				{"jetbrains-datagrip-a1b2c3", KindDesktopEntry, "jetbrains-datagrip-a1b2c3", nil},
 				{"nix-app", KindCommand, "", []string{"nix-app", "--flag"}},

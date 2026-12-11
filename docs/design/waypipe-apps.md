@@ -1630,7 +1630,10 @@ with fixture entries.
   `jetbrains-*` ID, or `Exec` under `/JetBrains/Toolbox/`). Otherwise
   `command`, taken from `Exec` without field codes. A `/nix/store/…`
   program is written by its name, since the path changes with each
-  update. With an ENTRY, the daemon runs the launch script's resolve mode
+  update. Kate and KWrite get `-b` if their entry lacks it (KWrite's
+  does), so they don't fork into the background where only user systemd
+  can track them (the T0 decision).
+  With an ENTRY, the daemon runs the launch script's resolve mode
   on the result, exactly as a launch would. If a `command` isn't found
   there (exit 4), it switches to `desktop_entry`.
 - **The snippet doesn't set `app_id`.** Since T16, a configured `app_id`

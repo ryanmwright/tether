@@ -2,6 +2,7 @@ package waypipe
 
 import (
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/ryanmwright/tether/internal/remotesh"
@@ -144,6 +145,14 @@ func (e RemoteEntry) Import() (kind Kind, target string, argv []string) {
 	argv = append([]string(nil), e.Exec...)
 	if strings.HasPrefix(argv[0], "/nix/store/") {
 		argv[0] = path.Base(argv[0])
+	}
+	// Kate and KWrite fork into the background unless they're told to
+	// block: tracking them would then need user systemd's scopes (T0).
+	switch path.Base(argv[0]) {
+	case "kate", "kwrite":
+		if !slices.Contains(argv, "-b") && !slices.Contains(argv, "--block") {
+			argv = slices.Insert(argv, 1, "-b")
+		}
 	}
 	return KindCommand, "", argv
 }
