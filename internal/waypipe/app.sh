@@ -48,17 +48,6 @@ say() { printf '%s\n' "$*" 2>/dev/null; }
 die() { code=$1; shift; printf 'tether-app: %s\n' "$*" >&2; exit "$code"; }
 pause() { sleep 0.2 2>/dev/null || sleep 1; }
 
-# find_tool prints the path of a program, looking in the Nix profiles too:
-# a non-interactive ssh session can have a thin PATH.
-find_tool() {
-	command -v "$1" 2>/dev/null && return 0
-	for d in "$HOME/.nix-profile/bin" "/etc/profiles/per-user/$(id -un)/bin" \
-		/run/current-system/sw/bin /nix/var/nix/profiles/default/bin /usr/local/bin /usr/bin /bin; do
-		[ -x "$d/$1" ] && { printf '%s\n' "$d/$1"; return 0; }
-	done
-	return 1
-}
-
 : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
 [ -d "$XDG_RUNTIME_DIR" ] && [ -w "$XDG_RUNTIME_DIR" ] ||
 	die 3 "no writable XDG_RUNTIME_DIR ($XDG_RUNTIME_DIR) on the remote; log in there once, or enable lingering (loginctl enable-linger)"
@@ -314,11 +303,50 @@ app_id_alts() {
 	printf '%s\n' "${alts# }"
 }
 
+# wltoolkit says whether the JetBrains IDE in directory $1 draws on Wayland:
+# WLToolkit set in its product-info.json (where newer IDEs may default to
+# it), its own VM options, Toolbox's beside it, or the user's custom ones.
+wltoolkit() {
+	ddn=$(sed -n 's/.*"dataDirectoryName"[ ]*:[ ]*"\([^"]*\)".*/\1/p' "$1/product-info.json" 2>/dev/null | sed -n 1p)
+	files="$1/product-info.json
+$1.vmoptions"
+	set +f
+	for f in "$1"/bin/*.vmoptions "$1"/bin/*/*.vmoptions; do
+		files="$files
+$f"
+	done
+	if [ -n "$ddn" ]; then
+		for f in "${XDG_CONFIG_HOME:-$HOME/.config}/JetBrains/$ddn"/*.vmoptions; do
+			files="$files
+$f"
+		done
+	fi
+	set -f
+	while IFS= read -r f; do
+		[ -r "$f" ] && grep -q 'awt\.toolkit\.name=WLToolkit' "$f" 2>/dev/null && return 0
+	done <<EOF
+$files
+EOF
+	return 1
+}
+
+# jetbrains_home prints the directory of the JetBrains IDE that command $1
+# runs, if it's one: <home>/bin/<launcher>, with <home>/product-info.json.
+jetbrains_home() {
+	exe=$(command -v "$1" 2>/dev/null) && exe=$(readlink -f "$exe" 2>/dev/null) || return 1
+	d=${exe%/*}
+	[ "${d##*/}" = bin ] && [ -f "${d%/*}/product-info.json" ] && printf '%s\n' "${d%/*}"
+}
+
 if [ -n "$resolve" ]; then
 	say "app_id=$app_id"
 	say "app_id_alts=$(app_id_alts "$@")"
 	say "app_id_from=$app_id_from"
 	resolve_icon
+	if [ "$kind" != flatpak ] && jb=$(jetbrains_home "$1") && [ -n "$jb" ]; then
+		say "jetbrains=$jb"
+		if wltoolkit "$jb"; then say "wayland=yes"; else say "wayland=no"; fi
+	fi
 	exit 0
 fi
 
@@ -448,10 +476,7 @@ native_pids() {
 	[ -n "$match_cmd" ] || return 0
 	name=$(base_name "$match_cmd")
 	# A JetBrains IDE runs as java, with its home directory in the command.
-	home=
-	exe=$(command -v "$match_cmd" 2>/dev/null) && exe=$(readlink -f "$exe" 2>/dev/null) || exe=
-	d=${exe%/*}
-	[ "${d##*/}" = bin ] && [ -f "${d%/*}/product-info.json" ] && home=${d%/*}
+	home=$(jetbrains_home "$match_cmd") || home=
 	ps -ww -u "$(id -u)" -o pid=,args= 2>/dev/null | while read -r p a0 a1 rest; do
 		[ "$p" = "$$" ] && continue
 		b=$(base_name "$a0")

@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T6, T8, T13, T16 and T18 are done (the minimum useful slice), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T8, T13, T16 and T18 are done (the minimum useful slice, and doctor), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1631,7 +1631,7 @@ with fixture entries.
   `command`, taken from `Exec` without field codes. A `/nix/store/…`
   program is written by its name, since the path changes with each
   update. Kate and KWrite get `-b` if their entry lacks it (KWrite's
-  does), so they don't fork into the background where only user systemd
+  has none), so they don't fork into the background where only user systemd
   can track them (the T0 decision).
   With an ENTRY, the daemon runs the launch script's resolve mode
   on the result, exactly as a launch would. If a `command` isn't found
@@ -1660,6 +1660,60 @@ with fixture entries.
   `--write`. A copy for an app that's never added stays until the icons
   are cleared; nothing sweeps the icon cache yet. Apps on a `local` host
   get no icon, since they don't need entries.
+
+## Findings from implementation (T7, 2026-12-11)
+
+Checked in the Plasma VM with a scratch daemon (home: `kraal`, remote:
+`laptop`). Every check was `ok`, and `sleep` said the laptop sleeps as
+it's set to, because there's no polkit rule. That matches T0. Not
+checked by hand: the `inhibit_ok` case (it needs the polkit rule) and the
+WLToolkit check against a real IDE.
+
+- **The app checks only run when the host has apps**: a profile's, or
+  one launched by hand that's still listed. A host without apps shows
+  none of them.
+- **Local** (section `local`):
+  - `waypipe`: `defaults.waypipe` on the daemon's PATH, with its
+    `--version` line.
+  - `wayland display`: the display the apps would show on. `tether
+    doctor` and the TUI now send their own `WAYLAND_DISPLAY` and
+    `XDG_RUNTIME_DIR` in `DoctorParams`, as `app.run` does. This is
+    resolved the same way as for a launch.
+  - `waypipe client`: a client is started on a scratch socket and
+    stopped again.
+- **Remote** (section `remote`), from one key=value script
+  (`waypipe.DoctorCommand`). It shares `find_tool` with the launch script,
+  which is now defined in Go and prepended to both:
+  - `remote waypipe`: fails when it's missing. **Version skew only
+    warns** (open question answered): warn when major.minor differs, and
+    don't refuse to launch, since waypipe may still work and the warning
+    says why it might not.
+  - `runtime dir`: `XDG_RUNTIME_DIR` exists and is writable; the fix is
+    `loginctl enable-linger`.
+  - `dbus-daemon`: required when any app uses `dbus = "isolated"` (since
+    T5, the private bus is a `dbus-daemon` in the scope, not
+    `dbus-run-session`); otherwise skipped.
+  - `user systemd`: warns when it can't be reached, because without it
+    an app that detaches isn't tracked (T0, T5).
+  - `sleep`: always `ok`, saying whether the remote stays awake while
+    apps show. Keeping it awake is opt-in (T0), so neither answer is a
+    problem. The script holds an inhibitor for a moment
+    (`systemd-inhibit --no-ask-password … true`) to find out.
+- **Apps** (section `apps`, from T16): each app's resolve. For a
+  JetBrains IDE (a launcher at `<home>/bin/…` with
+  `<home>/product-info.json`), the resolve mode now reports
+  `jetbrains=<home>` and `wayland=yes|no`. It looks for
+  `awt.toolkit.name=WLToolkit` in `product-info.json` (in case newer
+  IDEs make it the default), `bin/*.vmoptions`, Toolbox's
+  `<home>.vmoptions` and the user's
+  `~/.config/JetBrains/<dataDirectoryName>/*.vmoptions`. With `no`, the
+  check `<app> on Wayland` warns. That warning will be skipped for
+  `x11 = true` once T15 exists. Apps on a `local` host are now checked
+  too, run natively, without the app_id guess warning (they're
+  installed locally).
+- **Not done**: the lid switch (`HandleLidSwitch`). T0 couldn't say
+  whether it matters without hardware. `xwayland-satellite` comes with
+  T15.
 
 ## T0 results (partial, 2026-12-11)
 
@@ -1766,8 +1820,8 @@ account), the lid switch (needs hardware), `dbus = "filtered"`, and wprs.
   plus `restart="on-failure"` brings them back through their own session
   restore. Keeping in-memory state across a drop needs T17 or T19, or the Qt
   reconnect idea in T0 for Qt apps.
-- **Version skew** between home and laptop waypipe: decide whether doctor
-  should only warn, or whether `app.run` should refuse to launch.
+- **Version skew** between home and laptop waypipe (answered in T7): doctor
+  warns when major.minor differs; `app.run` doesn't refuse.
 - **Default `dbus` mode**: choose between `isolated`, `filtered` and
   `session` after the T0 tests. With the move check in place, `isolated` is
   no longer needed to avoid hand-offs, and it costs stored credentials.

@@ -87,11 +87,25 @@ PATH=$tether_path:$PATH
 unset tether_path f
 `
 
+// findTool defines find_tool, which prints the path of a program, looking
+// in the Nix profiles too: a non-interactive ssh session can have a thin
+// PATH.
+const findTool = `find_tool() {
+	command -v "$1" 2>/dev/null && return 0
+	for d in "$HOME/.nix-profile/bin" "/etc/profiles/per-user/$(id -un)/bin" \
+		/run/current-system/sw/bin /nix/var/nix/profiles/default/bin /usr/local/bin /usr/bin /bin; do
+		[ -x "$d/$1" ] && { printf '%s\n' "$d/$1"; return 0; }
+	done
+	return 1
+}
+`
+
 // Script is the launch script for a: the login profile, a prelude with a's
 // settings, then app.sh.
 func (a App) Script() string {
 	var b strings.Builder
 	b.WriteString(profileHeader)
+	b.WriteString(findTool)
 	set := func(name, value string) { fmt.Fprintf(&b, "%s=%s\n", name, remotesh.Quote(value)) }
 	set("kind", string(a.Kind))
 	set("target", a.Target)
@@ -198,6 +212,10 @@ type Output struct {
 	// AppIDAlts are other app_ids the window may have: toolkits differ.
 	AppIDAlts                              []string
 	IconName, IconPath, IconStamp, IconB64 string
+	// JetBrains is the directory of the JetBrains IDE the app runs, if it runs
+	// one, and Wayland says whether it draws on Wayland (WLToolkit is set).
+	JetBrains string
+	Wayland   bool
 }
 
 // ParseLine adds one line of the script's output to o. It reports whether
@@ -239,6 +257,10 @@ func (o *Output) ParseLine(line string) bool {
 		o.IconStamp = v
 	case "icon_b64":
 		o.IconB64 = v
+	case "jetbrains":
+		o.JetBrains = v
+	case "wayland":
+		o.Wayland = v == "yes"
 	case "found_owner":
 		o.FoundOwner = v
 	case "found_pids":

@@ -34,6 +34,13 @@ type appHarness struct {
 
 func startWithApps(t *testing.T, extraTOML string) *appHarness {
 	t.Helper()
+	return startWithAppsOn(t, extraTOML, true)
+}
+
+// startWithAppsOn is startWithApps, with the fakes on the remote's PATH or
+// not; either way, the remote's bin directory (under h.remote) is first.
+func startWithAppsOn(t *testing.T, extraTOML string, remoteFakes bool) *appHarness {
+	t.Helper()
 	fake := waypipetest.Install(t)
 	// Short paths: sockets go in them.
 	remote, err := os.MkdirTemp("", "tether-rt-")
@@ -44,6 +51,16 @@ func startWithApps(t *testing.T, extraTOML string) *appHarness {
 	// The remote gets the fakes, and a runtime directory of its own: no user
 	// systemd there, so apps are tracked by process group.
 	path := strings.ReplaceAll(os.Getenv("PATH"), "'", "")
+	if !remoteFakes {
+		var dirs []string
+		for _, d := range filepath.SplitList(path) {
+			if d != fake.Bin {
+				dirs = append(dirs, d)
+			}
+		}
+		path = strings.Join(dirs, ":")
+	}
+	path = filepath.Join(remote, "bin") + ":" + path
 	// Its .desktop files and icons are under remote/data and remote/sys.
 	srv := sshtest.StartWithConfig(t, fmt.Sprintf(
 		`ForceCommand env -u DBUS_SESSION_BUS_ADDRESS -u WAYLAND_DISPLAY PATH='%s' XDG_RUNTIME_DIR='%s' XDG_DATA_HOME='%s/data' XDG_DATA_DIRS='%s/sys' /bin/sh -c "$SSH_ORIGINAL_COMMAND"`,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -28,7 +29,7 @@ func newDoctorCmd(g *globalFlags) *cobra.Command {
 			}
 			defer c.Close()
 			var res api.DoctorResult
-			if err := c.Call(cmd.Context(), api.MethodDoctor, api.DoctorParams{Host: args[0]}, &res); err != nil {
+			if err := c.Call(cmd.Context(), api.MethodDoctor, api.DoctorParams{Host: args[0], WaylandDisplay: os.Getenv("WAYLAND_DISPLAY"), RuntimeDir: os.Getenv("XDG_RUNTIME_DIR")}, &res); err != nil {
 				return err
 			}
 			if asJSON {

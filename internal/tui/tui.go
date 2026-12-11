@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -657,7 +658,7 @@ func (m Model) runDoctor(host string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 		defer cancel()
 		var res api.DoctorResult
-		err := c.Call(ctx, api.MethodDoctor, api.DoctorParams{Host: host}, &res)
+		err := c.Call(ctx, api.MethodDoctor, api.DoctorParams{Host: host, WaylandDisplay: os.Getenv("WAYLAND_DISPLAY"), RuntimeDir: os.Getenv("XDG_RUNTIME_DIR")}, &res)
 		return doctorMsg{host: host, res: res, err: err}
 	}
 }

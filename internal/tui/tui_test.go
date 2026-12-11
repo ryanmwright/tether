@@ -331,7 +331,7 @@ func TestAddForward(t *testing.T) {
 func TestDoctorView(t *testing.T) {
 	m, fc := newModel(t)
 	m = press(t, moveTo(t, m, "dev"), "d")
-	if got := fc.last(); got.method != api.MethodDoctor || got.params != (api.DoctorParams{Host: "dev"}) {
+	if got := fc.last(); got.method != api.MethodDoctor || got.params.(api.DoctorParams).Host != "dev" {
 		t.Errorf("call = %+v", got)
 	}
 	s := screen(m)

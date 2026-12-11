@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/ryanmwright/tether/internal/api"
 	"github.com/ryanmwright/tether/internal/config"
 	"github.com/ryanmwright/tether/internal/desktop"
 	"github.com/ryanmwright/tether/internal/openssh"
@@ -158,42 +157,6 @@ func (d *Daemon) sweepEntries() {
 	if len(removed) > 0 {
 		d.log.Info("removed old .desktop entries", "entries", removed)
 	}
-}
-
-// checkApps reports, for each of the host's apps, what the remote resolves
-// it to: whether it's there, and whether its app_id (for its taskbar icon)
-// is known or a guess.
-func (dr *doctor) checkApps(ctx context.Context, m *openssh.Master) {
-	for _, a := range dr.apps {
-		wa := appScript(a.app, want{})
-		wa.Resolve, wa.KnownIconStamp, wa.Move = true, waypipe.NoIconData, string(config.MoveNever)
-		out, code, msg := resolveApp(ctx, m, wa)
-		name := a.id
-		switch {
-		case code != 0:
-			dr.add("apps", name, api.CheckFail, msg, appFix(code))
-		case out.AppIDFrom == "binary":
-			dr.add("apps", name, api.CheckWarn,
-				"app_id "+out.AppID+" is a guess (the command's name): the taskbar may show a generic icon for it",
-				"set app_id for the app: start it, then read \"Desktop file name\" or \"Window class\" in Plasma's window rules → Detect Window Properties")
-		default:
-			detail := "app_id " + out.AppID
-			if out.IconPath != "" {
-				detail += ", icon " + out.IconPath
-			}
-			dr.add("apps", name, api.CheckOK, detail, "")
-		}
-	}
-}
-
-func appFix(code int) string {
-	switch code {
-	case waypipe.ExitMissing:
-		return "install what's missing on the remote (waypipe, for one)"
-	case waypipe.ExitNotFound:
-		return "install the app on the remote, or fix its command, flatpak or desktop_entry"
-	}
-	return ""
 }
 
 func lastLine(s string) string {

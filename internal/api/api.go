@@ -404,6 +404,10 @@ type ReloadResult struct {
 
 type DoctorParams struct {
 	Host string `json:"host"`
+	// The caller's Wayland display and runtime directory, which its remote
+	// apps would show on (see AppRunParams).
+	WaylandDisplay string `json:"wayland_display,omitempty"`
+	RuntimeDir     string `json:"runtime_dir,omitempty"`
 }
 
 type CheckStatus string
