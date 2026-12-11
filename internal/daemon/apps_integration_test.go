@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -219,24 +220,65 @@ func TestAppRunAndStop(t *testing.T) {
 	}
 }
 
+// TestAppConnectionLost: after a dropped connection comes back, on-failure
+// and autostart apps run again, and a restart = "never" app stays lost.
 func TestAppConnectionLost(t *testing.T) {
-	h := startWithApps(t, fakeAppTOML+`restart = "on-failure"`+"\n")
-	if _, err := h.run(t, api.AppRunParams{Profile: "work", App: "fake"}); err != nil {
-		t.Fatal(err)
+	h := startWithApps(t, `
+[profiles.work]
+host = "dev"
+[[profiles.work.apps]]
+name = "keep"
+command = ["fake-keep", "keep"]
+app_id = "org.example.Keep"
+restart = "on-failure"
+[[profiles.work.apps]]
+name = "once"
+command = ["fake-once", "once"]
+app_id = "org.example.Once"
+[[profiles.work.apps]]
+name = "auto"
+command = ["fake-auto", "auto"]
+app_id = "org.example.Auto"
+autostart = true
+`)
+	for _, name := range []string{"keep", "once", "auto"} {
+		h.fake.App(t, "fake-"+name)
 	}
-	h.waitApp(t, "work/fake", api.AppRunning)
-	first := h.fake.Of(waypipetest.KindApp)[0]
+	h.call(t, api.MethodUp, api.TargetParams{Name: "work"}, nil)
+	h.waitApp(t, "work/auto", api.AppRunning)
+	for _, name := range []string{"keep", "once"} {
+		if _, err := h.run(t, api.AppRunParams{Profile: "work", App: name}); err != nil {
+			t.Fatal(err)
+		}
+		h.waitApp(t, "work/"+name, api.AppRunning)
+	}
+	first := h.fake.Of(waypipetest.KindApp)
 
 	h.srv.Stop()
-	if st := h.waitApp(t, "work/fake", api.AppLost); st.Error == "" {
-		t.Errorf("lost app: %+v", st)
+	for _, name := range []string{"keep", "once", "auto"} {
+		if st := h.waitApp(t, "work/"+name, api.AppLost); st.Error == "" {
+			t.Errorf("lost app: %+v", st)
+		}
 	}
-	waitGone(t, "the remote app", first)
+	waitGone(t, "the remote apps", first...)
 	waitGone(t, "the waypipe client", h.fake.Of(waypipetest.KindClient)[0])
 
 	h.srv.Restart(t)
-	h.fake.WaitFor(t, waypipetest.KindApp, 2, 15*time.Second) // relaunched after reconnecting
-	h.waitApp(t, "work/fake", api.AppRunning)
+	h.fake.WaitFor(t, waypipetest.KindApp, 5, 15*time.Second) // keep and auto again
+	h.waitApp(t, "work/keep", api.AppRunning)
+	h.waitApp(t, "work/auto", api.AppRunning)
+	h.call(t, api.MethodReload, nil, nil) // another sync pass
+	time.Sleep(time.Second)
+	starts := map[string]int{}
+	for _, r := range h.fake.Of(waypipetest.KindApp) {
+		starts[r.Args[len(r.Args)-1]]++
+	}
+	if want := map[string]int{"keep": 2, "once": 1, "auto": 2}; !maps.Equal(starts, want) {
+		t.Errorf("starts = %v; want %v", starts, want)
+	}
+	if st := app(h.status(t), "dev", "work/once"); st.State != api.AppLost {
+		t.Errorf("never app = %+v; want lost", st)
+	}
 }
 
 func TestAppProfileDown(t *testing.T) {

@@ -41,6 +41,8 @@ const Version = "0.11.0"
 type Fake struct {
 	Dir string // state: records.jsonl
 	Bin string // holds waypipe and AppName; first on PATH
+
+	helper string // the test binary the scripts run
 }
 
 // Record is one thing a fake did.
@@ -82,15 +84,30 @@ func Install(t *testing.T) *Fake {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.helper = helper
 	for name, mode := range map[string]string{"waypipe": "waypipe", AppName: "app"} {
-		script := fmt.Sprintf("#!/bin/sh\nTETHER_WAYPIPETEST=%s TETHER_WAYPIPETEST_DIR=%s exec %s \"$@\"\n",
-			mode, shellQuote(dir), shellQuote(helper))
-		if err := os.WriteFile(filepath.Join(f.Bin, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		f.write(t, name, mode)
 	}
 	t.Setenv("PATH", f.Bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return f
+}
+
+// App adds another command to f.Bin that runs the fake app, showing as name
+// among running processes. Apps with different names don't match each
+// other in tether's move check, which goes by command name. It returns name.
+func (f *Fake) App(t *testing.T, name string) string {
+	t.Helper()
+	f.write(t, name, "app")
+	return name
+}
+
+func (f *Fake) write(t *testing.T, name, mode string) {
+	t.Helper()
+	script := fmt.Sprintf("#!/bin/sh\nTETHER_WAYPIPETEST=%s TETHER_WAYPIPETEST_DIR=%s TETHER_WAYPIPETEST_NAME=%s exec %s \"$@\"\n",
+		mode, shellQuote(f.Dir), shellQuote(name), shellQuote(f.helper))
+	if err := os.WriteFile(filepath.Join(f.Bin, name), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }

@@ -1,6 +1,6 @@
 # Design: remote Wayland apps over tether (waypipe)
 
-> **Status: in progress.** T1–T9, T13, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
+> **Status: in progress.** T1–T9, T12, T13, T16 and T18 are done (the minimum useful slice, doctor and launcher entries), and T0 is partly done (see "T0 results"). The "Findings from implementation" sections list where the code differs from this design. Work through the remaining tasks in "Work breakdown" (T0–T20; T17, T19 and T20 are optional) in dependency order. The rest of T0 (Flatpak, JetBrains, lid switch, `filtered`, wprs) needs real hardware or accounts.
 
 ## Context
 
@@ -1036,7 +1036,7 @@ can reuse it.
   message, and an ad-hoc app form in `add.go`/`form.go`.
 - **Deps**: T6. **Done**: `tui_test.go` cases using `fakeClient`.
 
-**T12. `autostart` and `restart="on-failure"`**
+**T12. `autostart` and `restart="on-failure"`** (done; see "Findings from implementation (T12)")
 - Handle both in `syncApps`, with a backoff that gives up after 3 failures
   per minute.
 - **Deps**: T5 (and T6 to try it out). **Done**: an integration test where
@@ -1774,6 +1774,21 @@ to the old behaviour.
 
 **Not checked**: a Flatpak and DataGrip (neither is in the VM), a desktop
 other than Plasma.
+
+## Findings from implementation (T12, 2026-12-11)
+
+Both were built in T5 (`syncApps`; see "Findings from implementation (T5)").
+T12 added the integration test: `TestAppConnectionLost` runs an
+`on-failure` app, a `never` app and an `autostart` app, drops the
+connection with `sshtest`, and checks after `Restart` that the first and
+third run again and the `never` app stays `lost`.
+
+- **Apps from one binary count as one app in the move check**, which goes
+  by command name (T18). Two catalog apps with the same command, even with
+  different `app_id`s, take each other over: launching one moves the other
+  (`elsewhere`). That is what makes an ad-hoc `kate` and a profile's Kate
+  find each other, so it stays; the test gives each app its own fake binary
+  (`waypipetest.Fake.App`).
 
 ## T0 results (partial, 2026-12-11)
 

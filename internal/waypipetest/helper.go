@@ -29,11 +29,15 @@ func RunHelper() {
 	case "waypipe":
 		os.Exit(fakeWaypipe(os.Args[1:]))
 	case "app":
-		if filepath.Base(os.Args[0]) != AppName {
-			// Run as AppName, as a real app's command line shows it, so that
+		name := os.Getenv("TETHER_WAYPIPETEST_NAME")
+		if name == "" {
+			name = AppName
+		}
+		if filepath.Base(os.Args[0]) != name {
+			// Run as its name, as a real app's command line shows it, so that
 			// tether's move check finds it among running processes.
 			os.Setenv("TETHER_WAYPIPETEST", mode)
-			err := syscall.Exec("/proc/self/exe", append([]string{AppName}, os.Args[1:]...), os.Environ())
+			err := syscall.Exec("/proc/self/exe", append([]string{name}, os.Args[1:]...), os.Environ())
 			fmt.Fprintln(os.Stderr, "waypipetest: re-exec:", err)
 			os.Exit(2)
 		}
