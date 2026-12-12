@@ -91,6 +91,51 @@ find_desktop() {
 	return 1
 }
 
+# hex_groups says whether $1 is dash-separated hex groups with a digit
+# somewhere (a Toolbox install ID: a UUID, or an older short hash).
+hex_groups() {
+	case $1 in '' | -* | *- | *--* | *[!0-9a-f-]*) return 1 ;; *[0-9]*) return 0 ;; esac
+	return 1
+}
+
+# toolbox_entry prints the path of the Toolbox entry that replaced desktop
+# file ID $1. Toolbox names its entries jetbrains-<product>-<install ID>,
+# and the ID can change (a reinstall, an update): the one entry for the same
+# product counts. With several (two installs of an IDE), it's ambiguous.
+toolbox_entry() {
+	case $1 in jetbrains-?*-*) ;; *) return 1 ;; esac
+	prefix=${1#jetbrains-}
+	# Strip hex-only groups from the end: what's left is the product.
+	while :; do
+		case $prefix in *-*) ;; *) break ;; esac
+		case ${prefix##*-} in *[!0-9a-f]*) break ;; esac
+		prefix=${prefix%-*}
+	done
+	hex_groups "${1#jetbrains-"$prefix"-}" || return 1
+	prefix=jetbrains-$prefix
+	dirs="${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+	matches=
+	old_ifs=$IFS
+	IFS=:
+	set +f
+	for d in $dirs; do
+		[ -n "$d" ] || continue
+		for f in "$d/applications/$prefix"-*.desktop; do
+			id=${f##*/}
+			id=${id%.desktop}
+			[ -f "$f" ] && hex_groups "${id#"$prefix"-}" && matches="$matches${matches:+ }$f"
+		done
+	done
+	set -f
+	IFS=$old_ifs
+	case $matches in
+	'') return 1 ;;
+	*' '*) die 4 "$1.desktop not found on the remote, and there are several $prefix entries: ${matches}; set desktop_entry to one of them" ;;
+	esac
+	printf 'tether-app note: %s.desktop is gone; using %s, which replaced it\n' "$1" "$matches" >&2
+	printf '%s\n' "$matches"
+}
+
 wmclass='' icon='' entry_file=''
 case $kind in
 command)
@@ -99,7 +144,10 @@ command)
 flatpak)
 	;;
 desktop_entry)
-	file=$(find_desktop "$target") || die 4 "$target.desktop not found on the remote"
+	file=$(find_desktop "$target") || file=$(toolbox_entry "$target") || {
+		[ $? = 4 ] && exit 4 # several: toolbox_entry said so
+		die 4 "$target.desktop not found on the remote"
+	}
 	entry_file=$file
 	parsed=$(awk "$desktop_awk" "$file") || die 4 "can't read $file"
 	exec_words=
