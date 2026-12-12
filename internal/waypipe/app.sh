@@ -474,6 +474,31 @@ base_name() {
 	printf '%s\n' "${b%-wrapped}"
 }
 
+# user_procs prints "PID ARGS" for this user's processes: from ps, or from
+# /proc where there's no ps (minimal systems, the Nix build sandbox). The
+# /proc list has other users' processes too where they're readable; in_session
+# leaves those out.
+user_procs() {
+	if command -v ps >/dev/null 2>&1; then
+		ps -ww -u "$(id -u)" -o pid=,args= 2>/dev/null
+		return
+	fi
+	set +f
+	for d in /proc/[0-9]*; do
+		a=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
+		[ -n "$a" ] && printf '%s %s\n' "${d#/proc/}" "$a"
+	done
+	set -f
+}
+
+# ppid_of prints process $1's parent, from /proc (the command name in
+# brackets may hold spaces, so fields count from after it).
+ppid_of() {
+	s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+	set -- ${s##*) }
+	printf '%s\n' "$2"
+}
+
 # native_pids prints this user's processes that are the app, in this
 # session (the same runtime directory, as the registry is).
 native_pids() {
@@ -488,7 +513,7 @@ native_pids() {
 	name=$(base_name "$match_cmd")
 	# A JetBrains IDE runs as java, with its home directory in the command.
 	home=$(jetbrains_home "$match_cmd") || home=
-	ps -ww -u "$(id -u)" -o pid=,args= 2>/dev/null | while read -r p a0 a1 rest; do
+	user_procs | while read -r p a0 a1 rest; do
 		[ "$p" = "$$" ] && continue
 		b=$(base_name "$a0")
 		case $b in
@@ -755,7 +780,7 @@ cleanup() {
 flatpak_child() {
 	"$flatpak" ps --columns=pid,child-pid 2>/dev/null | while read -r p c; do
 		[ "$p" = "$app_pid" ] && { echo "$c"; return; }
-		pp=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+		pp=$(ppid_of "$p")
 		[ "$pp" = "$app_pid" ] && { echo "$c"; return; }
 	done
 }
