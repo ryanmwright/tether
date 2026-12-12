@@ -1905,6 +1905,21 @@ third run again and the `never` app stays `lost`.
   find each other, so it stays; the test gives each app its own fake binary
   (`waypipetest.Fake.App`).
 
+## Findings from deployment (2026-12-12)
+
+- **The launch script found other copies of an app only with `ps`.** The
+  Nix package build runs the tests in a sandbox without procps, so the move
+  check found nothing there, the script started the app instead of
+  reporting the copy, and three move tests timed out (`home-manager switch`
+  failed). Remotes without procps (minimal systems, some containers) would
+  have had the same silent gap. `user_procs` now reads `/proc` when there's
+  no `ps`. The script runs with globbing off, so that loop turns it on for
+  itself. `flatpak_child` reads the parent PID from `/proc/PID/stat`
+  instead of `ps`. The dev shell tests the `ps` path and the package build
+  the `/proc` one.
+- **dash isn't in the build sandbox**, so there the script tests run only
+  under bash and busybox.
+
 ## T0 results (partial, 2026-12-11)
 
 Run in a NixOS VM with Plasma 6 (Kate 26.04, Qt 6.11, waypipe 0.11).

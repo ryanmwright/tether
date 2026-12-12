@@ -316,7 +316,7 @@ func (s *started) wait(t *testing.T) int {
 				continue
 			}
 		case <-timeout:
-			t.Fatal("script didn't exit")
+			t.Fatalf("script didn't exit; output so far %+v", s.out)
 		}
 		break
 	}
