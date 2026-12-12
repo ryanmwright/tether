@@ -1323,6 +1323,22 @@ host for every app, and each app's `waypipe_args` after them:
   host's GPU. (A bare `--video=hw` doesn't pick a codec.)
 - `--no-gpu` if the host's GPU causes trouble.
 
+**Over the internet, latency matters more than bandwidth.** waypipe waits for
+the network on every frame (the next one is drawn once this machine says the
+last one is shown), and menus and popups take round trips before they
+appear. With a 40 ms round trip, a JetBrains IDE works but feels sluggish,
+and a smaller window or stronger compression barely changes that. (xpra over
+the same link wasn't better.) What helps:
+
+- A shorter network path: with Tailscale, check that `tailscale ping HOST`
+  says the connection is direct, not `via DERP`.
+- Fewer frames: turn off smooth scrolling and animations in the app (for
+  JetBrains IDEs, in Settings → Appearance & Behavior).
+- On a slow link (not just a distant one), `--compress=zstd=5 --threads=0`.
+
+`ping HOST` shows the round trip. On a LAN (a few ms) remote apps feel
+local.
+
 ### Troubleshooting
 
 - **"exited immediately — probably handed off to an instance already running
