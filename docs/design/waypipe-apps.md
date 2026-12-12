@@ -1938,7 +1938,14 @@ third run again and the `never` app stays `lost`.
   none of the files the check reads mentioning it. Newer IDEs pick Wayland
   themselves. To fix once it's known what those IDEs declare.
 - **Over the internet, apps are slow.** DataGrip loads and works, but
-  sluggishly. See the knobs in the README's Performance section.
+  sluggishly, on a 4096×1728 home screen. See the knobs in the README's
+  Performance section.
+- **xpra by hand wasn't better over the same link** (xpra 7.0, Fedora 45 on
+  both machines, DataGrip in X11 mode). It needed `xorg-x11-server-Xvfb` on
+  the laptop. Speed was "so-so", and Java tooltips flashed white before
+  showing. So xpra's encoding doesn't justify T17 for speed. T17 stays
+  optional, only for what waypipe can't do: apps that survive a dropped
+  connection, and moves that keep unsaved state.
 
 ## T0 results (partial, 2026-12-11)
 
