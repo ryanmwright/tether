@@ -117,6 +117,32 @@ func TestResolveDesktopEntryApp(t *testing.T) {
 	})
 }
 
+// TestResolveToolboxEntryReplaced: Toolbox gave the IDE's entry a new
+// install ID; the one entry for the same product is used, and with two it
+// says which.
+func TestResolveToolboxEntryReplaced(t *testing.T) {
+	forEachShell(t, func(t *testing.T, e *env) {
+		old := "jetbrains-datagrip-1870d65a-b1bd-4b27-87e8-fa86b9e24c81"
+		e.put("data/applications/jetbrains-datagrip-5f0c2e1b-aaaa-4c3d-9e8f-0123456789ab.desktop",
+			"[Desktop Entry]\nExec=fake-app %u\nStartupWMClass=jetbrains-datagrip\n")
+		// Other products, and an entry that isn't Toolbox's, don't count.
+		e.put("data/applications/jetbrains-datagrip-eap.desktop", "[Desktop Entry]\nExec=fake-app\n")
+		e.put("data/applications/jetbrains-clion-1a2b.desktop", "[Desktop Entry]\nExec=fake-app\n")
+		o := e.resolve(App{Kind: KindDesktopEntry, Target: old})
+		if o.AppID != "jetbrains-datagrip" {
+			t.Errorf("resolved %+v", o)
+		}
+
+		e.put("sysdata/applications/jetbrains-datagrip-9a9a.desktop", "[Desktop Entry]\nExec=fake-app\n")
+		if code := e.start(App{Kind: KindDesktopEntry, Target: old, Resolve: true}).wait(t); code != ExitNotFound {
+			t.Errorf("two candidates: exit = %d, want %d", code, ExitNotFound)
+		}
+		if code := e.start(App{Kind: KindDesktopEntry, Target: "jetbrains-rider-1a2b", Resolve: true}).wait(t); code != ExitNotFound {
+			t.Errorf("no candidate: exit = %d, want %d", code, ExitNotFound)
+		}
+	})
+}
+
 // TestResolveFlatpak: a Flatpak's app_id is its ID, and its icon is in the
 // Flatpak exports.
 func TestResolveFlatpak(t *testing.T) {

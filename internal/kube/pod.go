@@ -49,14 +49,15 @@ var heartbeatScript = fmt.Sprintf(`while read -r _; do touch %s; done`, aliveFil
 type Pod struct {
 	Name, Namespace, Node string
 
-	m     *openssh.Master
-	src   Source
-	beat  *exec.Cmd
-	stdin io.WriteCloser
-	stop  chan struct{}
-	done  chan struct{}
-	once  sync.Once
-	err   error
+	m        *openssh.Master
+	src      Source
+	beat     *exec.Cmd
+	stdin    io.WriteCloser
+	stop     chan struct{}
+	done     chan struct{}
+	once     sync.Once // sets err
+	stopOnce sync.Once // closes stop
+	err      error
 }
 
 // Done is closed when the pod goes away (its heartbeat session ended).
@@ -72,10 +73,11 @@ func (p *Pod) SFTPCommand() *exec.Cmd {
 		p.src.Opts.WithDefaults().SFTPServer, "-d", DataPath))
 }
 
-// Stop ends the heartbeat session and deletes the pod.
+// Stop ends the heartbeat session and deletes the pod. It may be called again:
+// a mount that fails to start stops its pod, and so does its caller.
 func (p *Pod) Stop(ctx context.Context) error {
 	p.once.Do(func() { p.err = fmt.Errorf("helper pod %s stopped", p.Name) })
-	close(p.stop)
+	p.stopOnce.Do(func() { close(p.stop) })
 	p.stdin.Close() // the heartbeat script sees EOF and exits
 	select {
 	case <-p.done:

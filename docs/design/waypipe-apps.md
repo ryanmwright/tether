@@ -1919,6 +1919,33 @@ third run again and the `never` app stays `lost`.
   the `/proc` one.
 - **dash isn't in the build sandbox**, so there the script tests run only
   under bash and busybox.
+- **A Nix waypipe on a non-NixOS remote can't use the GPU.** On Fedora,
+  waypipe from Nix failed with "Failed to create Vulkan instance: Unable to
+  find a Vulkan driver" as soon as DataGrip asked for GPU buffers, and the
+  IDE died with "Failed to initialize graphics environment" (status 3).
+  Fedora's own waypipe (with `mesa-vulkan-drivers`) on both machines works.
+  So does `--no-gpu`. tether finds `~/.nix-profile/bin/waypipe` before
+  `/usr/bin/waypipe`, so a leftover Nix copy has to be removed. Not handled
+  automatically yet; a doctor warning is a candidate.
+- **Toolbox entry IDs carry an install ID**
+  (`jetbrains-datagrip-1870d65a-b1bd-4b27-87e8-fa86b9e24c81`), which may change
+  on a reinstall or update. When the configured entry is gone, the script now
+  uses the one `jetbrains-<product>-<hex ID>` entry left for the same
+  product, and notes that in the app's log. With several, it fails and names
+  them. The registry key comes from `StartupWMClass`, so it doesn't change.
+- **The JetBrains Wayland check gives false warnings.** Doctor warned that
+  DataGrip (2026, JBR 25) draws with X11, but it loaded `WLToolkit` with
+  none of the files the check reads mentioning it. Newer IDEs pick Wayland
+  themselves. To fix once it's known what those IDEs declare.
+- **Over the internet, apps are slow.** DataGrip loads and works, but
+  sluggishly, on a 4096×1728 home screen. See the knobs in the README's
+  Performance section.
+- **xpra by hand wasn't better over the same link** (xpra 7.0, Fedora 45 on
+  both machines, DataGrip in X11 mode). It needed `xorg-x11-server-Xvfb` on
+  the laptop. Speed was "so-so", and Java tooltips flashed white before
+  showing. So xpra's encoding doesn't justify T17 for speed. T17 stays
+  optional, only for what waypipe can't do: apps that survive a dropped
+  connection, and moves that keep unsaved state.
 
 ## T0 results (partial, 2026-12-11)
 

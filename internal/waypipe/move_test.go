@@ -263,3 +263,33 @@ func TestScriptNativeSameMachineID(t *testing.T) {
 		}
 	})
 }
+
+// TestScriptMoveMultilineArgs: without ps, a line within another process's
+// argument isn't taken for a process of its own.
+func TestScriptMoveMultilineArgs(t *testing.T) {
+	forEachShell(t, func(t *testing.T, e *env) {
+		var dirs []string
+		for _, d := range filepath.SplitList(e.path) {
+			if _, err := os.Stat(filepath.Join(d, "ps")); err != nil {
+				dirs = append(dirs, d)
+			}
+		}
+		e.path = strings.Join(dirs, ":")
+		run := func(args ...string) *exec.Cmd {
+			cmd := exec.Command(args[0], args[1:]...)
+			cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+e.run)
+			if _, err := cmd.StdinPipe(); err != nil { // keeps read waiting
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+			return cmd
+		}
+		other := run("sleep", "60")
+		run("sh", "-c", "read -r x\n"+strconv.Itoa(other.Process.Pid)+" fake-app\n")
+		s := e.start(App{Kind: KindCommand, Argv: []string{"fake-app"}})
+		s.waitFor(t, "pid=")
+	})
+}

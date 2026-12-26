@@ -91,6 +91,51 @@ find_desktop() {
 	return 1
 }
 
+# hex_groups says whether $1 is dash-separated hex groups with a digit
+# somewhere (a Toolbox install ID: a UUID, or an older short hash).
+hex_groups() {
+	case $1 in '' | -* | *- | *--* | *[!0-9a-f-]*) return 1 ;; *[0-9]*) return 0 ;; esac
+	return 1
+}
+
+# toolbox_entry prints the path of the Toolbox entry that replaced desktop
+# file ID $1. Toolbox names its entries jetbrains-<product>-<install ID>,
+# and the ID can change (a reinstall, an update): the one entry for the same
+# product counts. With several (two installs of an IDE), it's ambiguous.
+toolbox_entry() {
+	case $1 in jetbrains-?*-*) ;; *) return 1 ;; esac
+	prefix=${1#jetbrains-}
+	# Strip hex-only groups from the end: what's left is the product.
+	while :; do
+		case $prefix in *-*) ;; *) break ;; esac
+		case ${prefix##*-} in *[!0-9a-f]*) break ;; esac
+		prefix=${prefix%-*}
+	done
+	hex_groups "${1#jetbrains-"$prefix"-}" || return 1
+	prefix=jetbrains-$prefix
+	dirs="${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+	matches=
+	old_ifs=$IFS
+	IFS=:
+	set +f
+	for d in $dirs; do
+		[ -n "$d" ] || continue
+		for f in "$d/applications/$prefix"-*.desktop; do
+			id=${f##*/}
+			id=${id%.desktop}
+			[ -f "$f" ] && hex_groups "${id#"$prefix"-}" && matches="$matches${matches:+ }$f"
+		done
+	done
+	set -f
+	IFS=$old_ifs
+	case $matches in
+	'') return 1 ;;
+	*' '*) die 4 "$1.desktop not found on the remote, and there are several $prefix entries: ${matches}; set desktop_entry to one of them" ;;
+	esac
+	printf 'tether-app note: %s.desktop is gone; using %s, which replaced it\n' "$1" "$matches" >&2
+	printf '%s\n' "$matches"
+}
+
 wmclass='' icon='' entry_file=''
 case $kind in
 command)
@@ -99,7 +144,10 @@ command)
 flatpak)
 	;;
 desktop_entry)
-	file=$(find_desktop "$target") || die 4 "$target.desktop not found on the remote"
+	file=$(find_desktop "$target") || file=$(toolbox_entry "$target") || {
+		[ $? = 4 ] && exit 4 # several: toolbox_entry said so
+		die 4 "$target.desktop not found on the remote"
+	}
 	entry_file=$file
 	parsed=$(awk "$desktop_awk" "$file") || die 4 "can't read $file"
 	exec_words=
@@ -452,7 +500,7 @@ inst=$XDG_RUNTIME_DIR/tether-apps
 # quit_timeout is left alone (ExitBusy) unless force is set.
 
 entry_get() { sed -n "s/^$2=//p" "$1" 2>/dev/null | sed -n 1p; }
-env_of() { tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | sed -n 1p; }
+env_of() { tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | sed -n "s/^$2=//p" | sed -n 1p; }
 alive() { for p; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
 
 # A registry entry is live while its launch script runs.
@@ -477,7 +525,9 @@ base_name() {
 # user_procs prints "PID ARGS" for this user's processes: from ps, or from
 # /proc where there's no ps (minimal systems, the Nix build sandbox). The
 # /proc list has other users' processes too where they're readable; in_session
-# leaves those out.
+# leaves those out. Newlines in arguments become spaces, one line a process:
+# this script itself runs as sh -c with all of its text as an argument, and
+# each line of it would be taken for a process.
 user_procs() {
 	if command -v ps >/dev/null 2>&1; then
 		ps -ww -u "$(id -u)" -o pid=,args= 2>/dev/null
@@ -485,7 +535,7 @@ user_procs() {
 	fi
 	set +f
 	for d in /proc/[0-9]*; do
-		a=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
+		a=$(tr '\0\n' '  ' 2>/dev/null <"$d/cmdline") || continue
 		[ -n "$a" ] && printf '%s %s\n' "${d#/proc/}" "$a"
 	done
 	set -f
@@ -718,10 +768,17 @@ read_app() {
 	[ -n "$app_pid" ]
 }
 
-# scope_pids prints the PIDs in the app's scope, if it has one.
-scope_pids() {
+# find_cg sets cg to the app's scope's cgroup, if it has a scope. It prints
+# nothing, so it needs no redirection: a trap that ran during one would lose
+# what it says to tether (moved=).
+find_cg() {
 	[ -n "$unit" ] || return 0
 	[ -n "$cg" ] || cg=$(sdctl show --property=ControlGroup --value "$unit.scope" 2>/dev/null)
+}
+
+# scope_pids prints the PIDs in the app's scope, if it has one.
+scope_pids() {
+	find_cg
 	[ -n "$cg" ] || return 0
 	for d in /sys/fs/cgroup /sys/fs/cgroup/unified /sys/fs/cgroup/systemd; do
 		[ -r "$d$cg/cgroup.procs" ] && { cat "$d$cg/cgroup.procs" 2>/dev/null; return 0; }
@@ -918,7 +975,7 @@ if [ "$backend" = native ]; then
 	copy_output
 	register
 	say "pid=$app_pid"
-	scope_pids >/dev/null
+	find_cg
 	wait "$app_pid"
 	rc=$?
 	while [ -n "$(app_pids)" ]; do
@@ -971,7 +1028,7 @@ if [ -n "$app_pid" ]; then
 	started=$(date +%s)
 	register
 	say "pid=$app_pid"
-	scope_pids >/dev/null # look the scope's cgroup up while it's there
+	find_cg # look the scope's cgroup up while it's there
 fi
 
 wait "$wp"
