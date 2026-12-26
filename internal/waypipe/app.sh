@@ -768,10 +768,17 @@ read_app() {
 	[ -n "$app_pid" ]
 }
 
-# scope_pids prints the PIDs in the app's scope, if it has one.
-scope_pids() {
+# find_cg sets cg to the app's scope's cgroup, if it has a scope. It prints
+# nothing, so it needs no redirection: a trap that ran during one would lose
+# what it says to tether (moved=).
+find_cg() {
 	[ -n "$unit" ] || return 0
 	[ -n "$cg" ] || cg=$(sdctl show --property=ControlGroup --value "$unit.scope" 2>/dev/null)
+}
+
+# scope_pids prints the PIDs in the app's scope, if it has one.
+scope_pids() {
+	find_cg
 	[ -n "$cg" ] || return 0
 	for d in /sys/fs/cgroup /sys/fs/cgroup/unified /sys/fs/cgroup/systemd; do
 		[ -r "$d$cg/cgroup.procs" ] && { cat "$d$cg/cgroup.procs" 2>/dev/null; return 0; }
@@ -968,7 +975,7 @@ if [ "$backend" = native ]; then
 	copy_output
 	register
 	say "pid=$app_pid"
-	scope_pids >/dev/null
+	find_cg
 	wait "$app_pid"
 	rc=$?
 	while [ -n "$(app_pids)" ]; do
@@ -1021,7 +1028,7 @@ if [ -n "$app_pid" ]; then
 	started=$(date +%s)
 	register
 	say "pid=$app_pid"
-	scope_pids >/dev/null # look the scope's cgroup up while it's there
+	find_cg # look the scope's cgroup up while it's there
 fi
 
 wait "$wp"
