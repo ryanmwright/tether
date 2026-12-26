@@ -96,20 +96,27 @@ func (c *Client) Call(ctx context.Context, method string, params, result any) er
 	if err := c.w.write(req); err != nil {
 		return err
 	}
+	var resp *message
 	select {
-	case resp := <-ch:
-		if resp.Error != nil {
-			return resp.Error
-		}
-		if result == nil {
-			return nil
-		}
-		return json.Unmarshal(resp.Result, result)
+	case resp = <-ch:
 	case <-c.done:
-		return c.err
+		// The reply may have come just before the connection closed (a call
+		// that stops the server): with both ready, select picks either.
+		select {
+		case resp = <-ch:
+		default:
+			return c.err
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	if resp.Error != nil {
+		return resp.Error
+	}
+	if result == nil {
+		return nil
+	}
+	return json.Unmarshal(resp.Result, result)
 }
 
 func (c *Client) readLoop() {

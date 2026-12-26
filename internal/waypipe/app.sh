@@ -500,7 +500,7 @@ inst=$XDG_RUNTIME_DIR/tether-apps
 # quit_timeout is left alone (ExitBusy) unless force is set.
 
 entry_get() { sed -n "s/^$2=//p" "$1" 2>/dev/null | sed -n 1p; }
-env_of() { tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | sed -n 1p; }
+env_of() { tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | sed -n "s/^$2=//p" | sed -n 1p; }
 alive() { for p; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
 
 # A registry entry is live while its launch script runs.
@@ -525,7 +525,9 @@ base_name() {
 # user_procs prints "PID ARGS" for this user's processes: from ps, or from
 # /proc where there's no ps (minimal systems, the Nix build sandbox). The
 # /proc list has other users' processes too where they're readable; in_session
-# leaves those out.
+# leaves those out. Newlines in arguments become spaces, one line a process:
+# this script itself runs as sh -c with all of its text as an argument, and
+# each line of it would be taken for a process.
 user_procs() {
 	if command -v ps >/dev/null 2>&1; then
 		ps -ww -u "$(id -u)" -o pid=,args= 2>/dev/null
@@ -533,7 +535,7 @@ user_procs() {
 	fi
 	set +f
 	for d in /proc/[0-9]*; do
-		a=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
+		a=$(tr '\0\n' '  ' 2>/dev/null <"$d/cmdline") || continue
 		[ -n "$a" ] && printf '%s %s\n' "${d#/proc/}" "$a"
 	done
 	set -f
